@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -8,6 +9,10 @@ from tetris3d.rules.difficulty import (
     DEFAULT_DIFFICULTY_CURVES,
     Difficulty,
     FallSpeedCurve,
+)
+from tetris3d.rules.modes import (
+    GameMode,
+    validate_time_limit_seconds,
 )
 from tetris3d.rules.shapes import SHAPES, Cell, TetracubeKind
 from tetris3d.rules.sources import ShuffledTetracubeSource, TetracubeSource
@@ -68,6 +73,7 @@ KICK_OFFSETS: tuple[Cell, ...] = (
 
 class EndReason(StrEnum):
     TOP_OUT = "top_out"
+    TIME_UP = "time_up"
 
 
 @dataclass(frozen=True)
@@ -109,6 +115,11 @@ class GameSnapshot:
     combo: int
     combo_bonus: int
     difficulty: Difficulty
+    mode: GameMode
+    duration_seconds: int | None
+    remaining_time_ms: int | None
+    elapsed_time_ms: int
+    paused: bool
 
 
 def _spawn_cells(kind: TetracubeKind) -> tuple[Cell, frozenset[Cell]]:
@@ -195,6 +206,8 @@ class GameSession:
         difficulty_curves: Mapping[Difficulty, FallSpeedCurve] | None = None,
         fall_interval_ms: int | None = None,
         kick_offsets: Sequence[Cell] | None = None,
+        mode: GameMode = GameMode.ENDLESS,
+        duration_seconds: int | None = None,
     ) -> None:
         if fall_interval_ms is not None and fall_interval_ms <= 0:
             raise ValueError("fall_interval_ms must be positive")
@@ -203,6 +216,23 @@ class GameSession:
         if difficulty_curves is not None:
             curves.update(difficulty_curves)
         self._difficulty_curves = curves
+        self._mode = GameMode(mode)
+        if self._mode is GameMode.TIMED:
+            if duration_seconds is None:
+                raise ValueError("duration_seconds is required in timed mode")
+            self._duration_seconds: int | None = validate_time_limit_seconds(
+                duration_seconds
+            )
+            self._remaining_time_ms: float | None = float(
+                self._duration_seconds * 1000
+            )
+        else:
+            if duration_seconds is not None:
+                raise ValueError(
+                    "duration_seconds is only valid in timed mode"
+                )
+            self._duration_seconds = None
+            self._remaining_time_ms = None
         self._tetracube_source = (
             tetracube_source or ShuffledTetracubeSource()
         )
@@ -223,6 +253,8 @@ class GameSession:
         self._score = 0
         self._combo = 0
         self._combo_bonus = 0
+        self._elapsed_time_ms = 0.0
+        self._paused = False
         self._fall_elapsed_ms = 0.0
         self._lock_elapsed_ms = 0.0
         self._lock_resets = 0
@@ -250,46 +282,121 @@ class GameSession:
             combo=self._combo,
             combo_bonus=self._combo_bonus,
             difficulty=self._difficulty,
+            mode=self._mode,
+            duration_seconds=self._duration_seconds,
+            remaining_time_ms=(
+                None
+                if self._remaining_time_ms is None
+                else max(
+                    0,
+                    math.ceil(self._remaining_time_ms - 1e-9),
+                )
+            ),
+            elapsed_time_ms=max(0, int(self._elapsed_time_ms + 1e-9)),
+            paused=self._paused,
         )
 
     def tick(self, elapsed_ms: int) -> None:
         """Advance simulated time by ``elapsed_ms`` milliseconds."""
         if elapsed_ms < 0:
             raise ValueError("elapsed_ms must not be negative")
-        if self._game_over:
+        if self._game_over or self._paused or self._active is None:
             return
-        remaining = float(elapsed_ms)
+        requested = float(elapsed_ms)
+        if requested <= 0.0:
+            return
+        if self._remaining_time_ms is not None:
+            if self._remaining_time_ms <= 1e-9:
+                self._end_time_up()
+                return
+            budget = min(requested, self._remaining_time_ms)
+            deadline_capped = self._remaining_time_ms <= requested + 1e-9
+        else:
+            budget = requested
+            deadline_capped = False
+
+        consumed = 0.0
         while (
-            remaining > 0.0
+            consumed < budget - 1e-9
             and not self._game_over
             and self._active is not None
         ):
+            available = budget - consumed
             if self._is_grounded():
-                time_to_lock = GROUNDED_LOCK_MS - self._lock_elapsed_ms
-                if time_to_lock <= 1e-9:
+                time_to_event = GROUNDED_LOCK_MS - self._lock_elapsed_ms
+                if time_to_event <= 1e-9:
                     self._lock_active()
                     continue
-                step = min(remaining, time_to_lock)
-                self._lock_elapsed_ms += step
-                remaining -= step
-                if self._lock_elapsed_ms >= GROUNDED_LOCK_MS - 1e-9:
-                    self._lock_active()
-                continue
+                grounded = True
+            else:
+                interval = self._effective_fall_interval_ms()
+                time_to_event = interval - self._fall_elapsed_ms
+                if time_to_event <= 1e-9:
+                    self._fall_elapsed_ms = 0.0
+                    self._fall_one_cell()
+                    continue
+                grounded = False
 
-            interval = self._effective_fall_interval_ms()
-            time_to_fall = interval - self._fall_elapsed_ms
-            if time_to_fall <= 1e-9:
-                self._fall_elapsed_ms = 0.0
-                self._fall_one_cell()
-                continue
-            step = min(remaining, time_to_fall)
-            self._fall_elapsed_ms += step
-            remaining -= step
-            if self._fall_elapsed_ms >= interval - 1e-9:
+            if (
+                time_to_event > available + 1e-9
+                or deadline_capped
+                and time_to_event >= available - 1e-9
+            ):
+                if grounded:
+                    self._lock_elapsed_ms += available
+                else:
+                    self._fall_elapsed_ms += available
+                consumed += available
+                break
+
+            if grounded:
+                self._lock_elapsed_ms += time_to_event
+                consumed += time_to_event
+                self._lock_active()
+            else:
+                self._fall_elapsed_ms += time_to_event
+                consumed += time_to_event
                 self._fall_elapsed_ms = max(
                     0.0, self._fall_elapsed_ms - interval
                 )
                 self._fall_one_cell()
+
+        self._elapsed_time_ms += consumed
+        if self._remaining_time_ms is not None:
+            self._remaining_time_ms = max(
+                0.0, self._remaining_time_ms - consumed
+            )
+            if self._remaining_time_ms <= 1e-9:
+                self._remaining_time_ms = 0.0
+                self._end_time_up()
+
+    def _end_time_up(self) -> None:
+        self._active = None
+        self._next_kind = None
+        self._game_over = True
+        self._end_reason = EndReason.TIME_UP
+        self._paused = False
+
+    def pause(self) -> bool:
+        """Freeze gameplay and the timer. Returns whether state changed."""
+        if self._game_over or self._paused:
+            return False
+        self._paused = True
+        return True
+
+    def resume(self) -> bool:
+        """Resume a paused game. Returns whether state changed."""
+        if self._game_over or not self._paused:
+            return False
+        self._paused = False
+        return True
+
+    def toggle_pause(self) -> bool:
+        """Toggle pause for an active game. Returns whether state changed."""
+        if self._game_over:
+            return False
+        self._paused = not self._paused
+        return True
 
     def move(self, dx: int, dy: int) -> bool:
         """Move the active tetracube one cell along x or y.
@@ -298,7 +405,7 @@ class GameSession:
         """
         if abs(dx) + abs(dy) != 1:
             raise ValueError("move takes exactly one unit step along x or y")
-        if self._game_over or self._active is None:
+        if self._game_over or self._paused or self._active is None:
             return False
         was_grounded = self._is_grounded()
         if not self._try_shift(dx, dy, 0):
@@ -308,11 +415,13 @@ class GameSession:
 
     def set_soft_drop(self, held: bool) -> None:
         """Set whether soft drop is being held."""
+        if self._game_over or self._paused:
+            return
         self._soft_drop = held
 
     def hard_drop(self) -> None:
         """Drop the active tetracube to its lowest position and lock it."""
-        if self._game_over or self._active is None:
+        if self._game_over or self._paused or self._active is None:
             return
         cells_dropped = 0
         while self._try_shift(0, 0, -1):
@@ -327,7 +436,12 @@ class GameSession:
         Each tetracube can be held at most once. Returns whether the hold
         was accepted.
         """
-        if self._game_over or self._active is None or self._hold_used:
+        if (
+            self._game_over
+            or self._paused
+            or self._active is None
+            or self._hold_used
+        ):
             return False
         current_kind = self._active.kind
         if self._held_kind is None:
@@ -352,7 +466,7 @@ class GameSession:
         """
         if direction not in (-1, 1):
             raise ValueError("direction must be 1 or -1")
-        if self._game_over or self._active is None:
+        if self._game_over or self._paused or self._active is None:
             return False
         was_grounded = self._is_grounded()
         rotated = _rotate_cells(
