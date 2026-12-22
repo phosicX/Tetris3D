@@ -1,19 +1,33 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
+from tetris3d.rules.difficulty import (
+    DEFAULT_DIFFICULTY_CURVES,
+    Difficulty,
+    FallSpeedCurve,
+)
 from tetris3d.rules.shapes import SHAPES, Cell, TetracubeKind
 from tetris3d.rules.sources import ShuffledTetracubeSource, TetracubeSource
 
 BOARD_WIDTH = 5
 BOARD_DEPTH = 5
 BOARD_HEIGHT = 12
-DEFAULT_FALL_INTERVAL_MS = 600
+DEFAULT_FALL_INTERVAL_MS = DEFAULT_DIFFICULTY_CURVES[
+    Difficulty.NORMAL
+].initial_interval_ms
 GROUNDED_LOCK_MS = 500
 MAX_LOCK_RESETS = 15
 SOFT_DROP_SPEEDUP = 20
+LAYER_CLEAR_POINTS: dict[int, int] = {
+    1: 100,
+    2: 300,
+    3: 500,
+    4: 800,
+}
+COMBO_BONUS_STEP = 50
 
 
 class RotationAxis(StrEnum):
@@ -89,6 +103,12 @@ class GameSnapshot:
     hold_used: bool
     game_over: bool
     end_reason: EndReason | None
+    total_cleared_layers: int
+    score: int
+    level: int
+    combo: int
+    combo_bonus: int
+    difficulty: Difficulty
 
 
 def _spawn_cells(kind: TetracubeKind) -> tuple[Cell, frozenset[Cell]]:
@@ -171,11 +191,18 @@ class GameSession:
         self,
         *,
         tetracube_source: TetracubeSource | None = None,
-        fall_interval_ms: int = DEFAULT_FALL_INTERVAL_MS,
+        difficulty: Difficulty = Difficulty.NORMAL,
+        difficulty_curves: Mapping[Difficulty, FallSpeedCurve] | None = None,
+        fall_interval_ms: int | None = None,
         kick_offsets: Sequence[Cell] | None = None,
     ) -> None:
-        if fall_interval_ms <= 0:
+        if fall_interval_ms is not None and fall_interval_ms <= 0:
             raise ValueError("fall_interval_ms must be positive")
+        self._difficulty = Difficulty(difficulty)
+        curves = dict(DEFAULT_DIFFICULTY_CURVES)
+        if difficulty_curves is not None:
+            curves.update(difficulty_curves)
+        self._difficulty_curves = curves
         self._tetracube_source = (
             tetracube_source or ShuffledTetracubeSource()
         )
@@ -192,6 +219,10 @@ class GameSession:
         self._hold_used = False
         self._game_over = False
         self._end_reason: EndReason | None = None
+        self._total_cleared_layers = 0
+        self._score = 0
+        self._combo = 0
+        self._combo_bonus = 0
         self._fall_elapsed_ms = 0.0
         self._lock_elapsed_ms = 0.0
         self._lock_resets = 0
@@ -213,6 +244,12 @@ class GameSession:
             hold_used=self._hold_used,
             game_over=self._game_over,
             end_reason=self._end_reason,
+            total_cleared_layers=self._total_cleared_layers,
+            score=self._score,
+            level=self._level,
+            combo=self._combo,
+            combo_bonus=self._combo_bonus,
+            difficulty=self._difficulty,
         )
 
     def tick(self, elapsed_ms: int) -> None:
@@ -243,7 +280,7 @@ class GameSession:
             time_to_fall = interval - self._fall_elapsed_ms
             if time_to_fall <= 1e-9:
                 self._fall_elapsed_ms = 0.0
-                self._try_shift(0, 0, -1)
+                self._fall_one_cell()
                 continue
             step = min(remaining, time_to_fall)
             self._fall_elapsed_ms += step
@@ -252,7 +289,7 @@ class GameSession:
                 self._fall_elapsed_ms = max(
                     0.0, self._fall_elapsed_ms - interval
                 )
-                self._try_shift(0, 0, -1)
+                self._fall_one_cell()
 
     def move(self, dx: int, dy: int) -> bool:
         """Move the active tetracube one cell along x or y.
@@ -277,8 +314,10 @@ class GameSession:
         """Drop the active tetracube to its lowest position and lock it."""
         if self._game_over or self._active is None:
             return
+        cells_dropped = 0
         while self._try_shift(0, 0, -1):
-            pass
+            cells_dropped += 1
+        self._score += 2 * cells_dropped
         self._lock_active()
         self._fall_elapsed_ms = 0
 
@@ -345,9 +384,17 @@ class GameSession:
         return not self._fits(below)
 
     def _effective_fall_interval_ms(self) -> float:
+        interval = self._natural_fall_interval_ms()
         if self._soft_drop:
-            return self._fall_interval_ms / SOFT_DROP_SPEEDUP
-        return float(self._fall_interval_ms)
+            return interval / SOFT_DROP_SPEEDUP
+        return interval
+
+    def _natural_fall_interval_ms(self) -> float:
+        if self._fall_interval_ms is not None:
+            return float(self._fall_interval_ms)
+        return float(
+            self._difficulty_curves[self._difficulty].interval_ms(self._level)
+        )
 
     def _update_grounded_lock_after_adjustment(
         self, was_grounded: bool
@@ -384,7 +431,51 @@ class GameSession:
         for cell in self._active.cells:
             self._locked[cell] = self._active.kind
         self._active = None
+        level_before_clear = self._level
+        cleared = self._clear_completed_layers()
+        if cleared:
+            self._score += LAYER_CLEAR_POINTS[cleared] * level_before_clear
+            self._combo += 1
+            if self._combo >= 2:
+                self._combo_bonus = (
+                    COMBO_BONUS_STEP
+                    * (self._combo - 1)
+                    * level_before_clear
+                )
+                self._score += self._combo_bonus
+            else:
+                self._combo_bonus = 0
+        else:
+            self._combo = 0
+            self._combo_bonus = 0
         self._spawn_next_tetracube()
+
+    @property
+    def _level(self) -> int:
+        return self._total_cleared_layers // 10 + 1
+
+    def _clear_completed_layers(self) -> int:
+        completed = [
+            z
+            for z in range(BOARD_HEIGHT)
+            if all(
+                (x, y, z) in self._locked
+                for x in range(BOARD_WIDTH)
+                for y in range(BOARD_DEPTH)
+            )
+        ]
+        if not completed:
+            return 0
+        completed_set = set(completed)
+        survivors: dict[Cell, TetracubeKind] = {}
+        for (x, y, z), kind in self._locked.items():
+            if z in completed_set:
+                continue
+            drop = sum(layer < z for layer in completed)
+            survivors[(x, y, z - drop)] = kind
+        self._locked = survivors
+        self._total_cleared_layers += len(completed)
+        return len(completed)
 
     def _try_shift(self, dx: int, dy: int, dz: int) -> bool:
         if self._game_over or self._active is None:
@@ -403,6 +494,12 @@ class GameSession:
             pivot=(pivot[0] + dx, pivot[1] + dy, pivot[2] + dz),
         )
         return True
+
+    def _fall_one_cell(self) -> bool:
+        moved = self._try_shift(0, 0, -1)
+        if moved and self._soft_drop:
+            self._score += 1
+        return moved
 
     def _set_active_cells(
         self,

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from panda3d.core import NodePath, Point3, Vec3
 from ursina import (
+    Button,
     Entity,
     Text,
     Ursina,
@@ -15,6 +18,7 @@ from ursina import (
 )
 from ursina.shaders import unlit_shader
 
+from tetris3d.rules.difficulty import Difficulty, FallSpeedCurve
 from tetris3d.rules.game import (
     BOARD_DEPTH,
     BOARD_HEIGHT,
@@ -28,6 +32,19 @@ WINDOW_SIZE = (1280, 720)
 CELL_SCALE = 0.92
 PREVIEW_SCALE = 0.6
 PREVIEW_POSITION = (-6.5, 11.0, 0.0)
+DIFFICULTY_OPTIONS: dict[Difficulty, tuple[str, str, float]] = {
+    Difficulty.EASY: ("1", "EASY", 0.55),
+    Difficulty.NORMAL: ("2", "NORMAL", 0.68),
+    Difficulty.HARD: ("3", "HARD", 0.81),
+}
+DIFFICULTY_KEYS = {
+    shortcut: difficulty
+    for difficulty, (shortcut, _, _) in DIFFICULTY_OPTIONS.items()
+}
+DIFFICULTY_LABELS = {
+    difficulty: label
+    for difficulty, (_, label, _) in DIFFICULTY_OPTIONS.items()
+}
 
 SHAPE_COLORS = {
     TetracubeKind.I: color.rgba32(80, 220, 255),
@@ -99,16 +116,24 @@ def _sync_cubes(
 class GameController(Entity):
     """Owns the Ursina entities and feeds input/time to a GameSession."""
 
-    def __init__(self, session: GameSession) -> None:
+    def __init__(
+        self,
+        session: GameSession,
+        *,
+        difficulty_curves: Mapping[Difficulty, FallSpeedCurve] | None = None,
+    ) -> None:
         super().__init__(parent=scene)
         self.session = session
+        self._difficulty_curves = difficulty_curves
         self._locked_entities: dict[Cell, CubeEntity] = {}
         self._active_entities: dict[Cell, CubeEntity] = {}
+        self._difficulty_buttons: dict[Difficulty, Button] = {}
         self._preview_kind: TetracubeKind | None = None
         self._preview_cubes: list[Entity] = []
         self._elapsed_ms = 0.0
         self._game_over_shown = False
         self._space_held = False
+        self._shown_difficulty: Difficulty | None = None
         self._build_board()
         self._build_hud()
         self._sync_visuals()
@@ -155,10 +180,24 @@ class GameController(Entity):
             self.session.rotate(RotationAxis.Y, 1)
         elif key == "c":
             self.session.hold()
+        elif key in DIFFICULTY_KEYS:
+            self.select_difficulty(DIFFICULTY_KEYS[key])
         else:
             return False
         self._sync_visuals()
         return True
+
+    def select_difficulty(self, difficulty: Difficulty) -> None:
+        """Start a fresh game at ``difficulty`` without changing the rules."""
+        self.session = GameSession(
+            difficulty=difficulty,
+            difficulty_curves=self._difficulty_curves,
+        )
+        self._elapsed_ms = 0.0
+        self._space_held = False
+        self._game_over_shown = False
+        self._game_over_text.enabled = False
+        self._sync_visuals()
 
     def _add_box(
         self,
@@ -303,7 +342,8 @@ class GameController(Entity):
             text=(
                 "A/D: left/right   W/S: forward/back   Q/E: yaw   "
                 "R/F: pitch   T/G: roll\n"
-                "LEFT SHIFT: soft drop   SPACE: hard drop   C: hold"
+                "LEFT SHIFT: soft drop   SPACE: hard drop   C: hold   "
+                "1/2/3: difficulty (new game)"
             ),
             parent=camera.ui,
             origin=(-0.5, 0.5),
@@ -311,6 +351,15 @@ class GameController(Entity):
             scale=0.85,
             color=color.rgba32(190, 220, 255, 220),
         )
+        self._stats_text = Text(
+            text="",
+            parent=camera.ui,
+            origin=(-0.5, 0.5),
+            position=(-0.86, 0.45),
+            scale=1.35,
+            color=color.rgba32(220, 238, 255, 240),
+        )
+        self._build_difficulty_buttons()
         self._preview_root = Entity(
             parent=self,
             position=PREVIEW_POSITION,
@@ -333,6 +382,33 @@ class GameController(Entity):
             color=color.rgba32(255, 100, 115, 255),
             enabled=False,
         )
+
+    def _build_difficulty_buttons(self) -> None:
+        for difficulty, (_, label, x_position) in DIFFICULTY_OPTIONS.items():
+            self._difficulty_buttons[difficulty] = Button(
+                text=label,
+                parent=camera.ui,
+                scale=(0.11, 0.045),
+                position=(x_position, -0.39),
+                color=color.rgba32(25, 46, 72, 220),
+                highlight_color=color.rgba32(55, 100, 150, 240),
+                text_color=color.rgba32(210, 232, 255, 240),
+                text_size=0.75,
+                on_click=lambda selected=difficulty: self.select_difficulty(
+                    selected
+                ),
+            )
+
+    def _sync_difficulty_buttons(self, difficulty: Difficulty) -> None:
+        if self._shown_difficulty == difficulty:
+            return
+        for button_difficulty, button in self._difficulty_buttons.items():
+            button.color = (
+                color.rgba32(70, 140, 210, 235)
+                if button_difficulty == difficulty
+                else color.rgba32(25, 46, 72, 220)
+            )
+        self._shown_difficulty = difficulty
 
     def _sync_preview(
         self,
@@ -375,6 +451,14 @@ class GameController(Entity):
 
     def _sync_visuals(self) -> None:
         snapshot = self.session.snapshot()
+        self._stats_text.text = (
+            f"SCORE  {snapshot.score}\n"
+            f"LEVEL  {snapshot.level}\n"
+            f"LAYERS {snapshot.total_cleared_layers}\n"
+            f"COMBO  x{snapshot.combo}   +{snapshot.combo_bonus}\n"
+            f"DIFFICULTY  {DIFFICULTY_LABELS[snapshot.difficulty]}"
+        )
+        self._sync_difficulty_buttons(snapshot.difficulty)
         if snapshot.game_over and not self._game_over_shown:
             self._game_over_text.enabled = True
             self._game_over_shown = True
