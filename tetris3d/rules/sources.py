@@ -1,26 +1,24 @@
 from __future__ import annotations
 
-import random
 from typing import Protocol
 
 from tetris3d.rules.shapes import TetracubeKind
 
 
-class PieceSource(Protocol):
-    """Supplies the kind of each newly spawned piece."""
+class TetracubeSource(Protocol):
+    """Supplies the kind of each newly spawned tetracube."""
 
     def next_kind(self) -> TetracubeKind: ...
 
 
-class BagPieceSource:
-    """An 8-bag randomiser: every kind appears once per shuffled bag."""
+class CyclingTetracubeSource:
+    """Supplies the eight kinds in a fixed, repeating order."""
 
-    def __init__(self, rng: random.Random | None = None) -> None:
-        self._rng = rng if rng is not None else random.Random()
-        self._bag: list[TetracubeKind] = []
+    def __init__(self) -> None:
+        self._kinds = tuple(TetracubeKind)
+        self._next_index = 0
 
     def next_kind(self) -> TetracubeKind:
-        if not self._bag:
-            self._bag = list(TetracubeKind)
-            self._rng.shuffle(self._bag)
-        return self._bag.pop()
+        kind = self._kinds[self._next_index]
+        self._next_index = (self._next_index + 1) % len(self._kinds)
+        return kind

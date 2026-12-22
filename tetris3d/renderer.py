@@ -234,17 +234,17 @@ class GameController(Entity):
             )
 
         # Horizontal layer rings and vertical wall lines.
-        for level in range(1, BOARD_HEIGHT):
+        for layer in range(1, BOARD_HEIGHT):
             for z in (-depth / 2, depth / 2):
                 self._add_box(
-                    (0, level, z),
+                    (0, layer, z),
                     (width, 0.025, 0.025),
                     grid,
                     name="grid_ring",
                 )
             for x in (-width / 2, width / 2):
                 self._add_box(
-                    (x, level, 0),
+                    (x, layer, 0),
                     (0.025, 0.025, depth),
                     grid,
                     name="grid_ring",
@@ -301,11 +301,14 @@ class GameController(Entity):
             scale=CELL_SCALE,
         )
 
-        active_piece = snapshot.active_piece
+        active_tetracube = snapshot.active_tetracube
         active = (
             {}
-            if active_piece is None
-            else {cell: active_piece.kind for cell in active_piece.cells}
+            if active_tetracube is None
+            else {
+                cell: active_tetracube.kind
+                for cell in active_tetracube.cells
+            }
         )
         _sync_cubes(
             self._active_entities,

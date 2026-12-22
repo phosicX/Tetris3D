@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from tetris3d.rules.shapes import SHAPES, Cell, TetracubeKind
-from tetris3d.rules.sources import BagPieceSource, PieceSource
+from tetris3d.rules.sources import CyclingTetracubeSource, TetracubeSource
 
 BOARD_WIDTH = 5
 BOARD_DEPTH = 5
@@ -17,7 +17,12 @@ class EndReason(StrEnum):
 
 
 @dataclass(frozen=True)
-class ActivePiece:
+class ActiveTetracube:
+    """The 落块 currently being controlled.
+
+    ``anchor`` is the minimum (x, y, z) cell of its current placement.
+    """
+
     kind: TetracubeKind
     anchor: Cell
     cells: frozenset[Cell]
@@ -34,7 +39,7 @@ class GameSnapshot:
     board_width: int
     board_depth: int
     board_height: int
-    active_piece: ActivePiece | None
+    active_tetracube: ActiveTetracube | None
     locked_cubes: frozenset[LockedCube]
     game_over: bool
     end_reason: EndReason | None
@@ -62,26 +67,26 @@ class GameSession:
     def __init__(
         self,
         *,
-        piece_source: PieceSource | None = None,
+        tetracube_source: TetracubeSource | None = None,
         fall_interval_ms: int = DEFAULT_FALL_INTERVAL_MS,
     ) -> None:
         if fall_interval_ms <= 0:
             raise ValueError("fall_interval_ms must be positive")
-        self._piece_source = piece_source or BagPieceSource()
+        self._tetracube_source = tetracube_source or CyclingTetracubeSource()
         self._fall_interval_ms = fall_interval_ms
         self._locked: dict[Cell, TetracubeKind] = {}
-        self._active: ActivePiece | None = None
+        self._active: ActiveTetracube | None = None
         self._game_over = False
         self._end_reason: EndReason | None = None
         self._fall_elapsed_ms = 0
-        self._spawn_next_piece()
+        self._spawn_next_tetracube()
 
     def snapshot(self) -> GameSnapshot:
         return GameSnapshot(
             board_width=BOARD_WIDTH,
             board_depth=BOARD_DEPTH,
             board_height=BOARD_HEIGHT,
-            active_piece=self._active,
+            active_tetracube=self._active,
             locked_cubes=frozenset(
                 LockedCube(cell=cell, kind=kind)
                 for cell, kind in self._locked.items()
@@ -105,16 +110,16 @@ class GameSession:
                     break
 
     def move(self, dx: int, dy: int) -> bool:
-        """Move the active piece one cell along x or y.
+        """Move the active tetracube one cell along x or y.
 
-        Returns whether the piece moved. A blocked move leaves it unchanged.
+        Returns whether it moved. A blocked move leaves it unchanged.
         """
         if abs(dx) + abs(dy) != 1:
             raise ValueError("move takes exactly one unit step along x or y")
         return self._try_shift(dx, dy, 0)
 
     def hard_drop(self) -> None:
-        """Drop the active piece to its lowest position and lock it."""
+        """Drop the active tetracube to its lowest position and lock it."""
         if self._game_over or self._active is None:
             return
         while self._try_shift(0, 0, -1):
@@ -140,7 +145,7 @@ class GameSession:
         for cell in self._active.cells:
             self._locked[cell] = self._active.kind
         self._active = None
-        self._spawn_next_piece()
+        self._spawn_next_tetracube()
 
     def _try_shift(self, dx: int, dy: int, dz: int) -> bool:
         if self._game_over or self._active is None:
@@ -151,19 +156,19 @@ class GameSession:
         if not self._fits(shifted):
             return False
         anchor = self._active.anchor
-        self._active = ActivePiece(
+        self._active = ActiveTetracube(
             kind=self._active.kind,
             anchor=(anchor[0] + dx, anchor[1] + dy, anchor[2] + dz),
             cells=shifted,
         )
         return True
 
-    def _spawn_next_piece(self) -> None:
-        kind = self._piece_source.next_kind()
+    def _spawn_next_tetracube(self) -> None:
+        kind = self._tetracube_source.next_kind()
         anchor, cells = _spawn_cells(kind)
         if cells & self._locked.keys():
             self._active = None
             self._game_over = True
             self._end_reason = EndReason.TOP_OUT
             return
-        self._active = ActivePiece(kind=kind, anchor=anchor, cells=cells)
+        self._active = ActiveTetracube(kind=kind, anchor=anchor, cells=cells)

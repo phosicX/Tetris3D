@@ -5,9 +5,13 @@ import pytest
 from tetris3d.rules.game import EndReason, GameSession, GameSnapshot, LockedCube
 from tetris3d.rules.shapes import TetracubeKind
 
+O_SPAWN_CELLS = frozenset(
+    {(1, 1, 11), (2, 1, 11), (1, 2, 11), (2, 2, 11)}
+)
 
-class FixedPieces:
-    """Deterministic piece source for tests."""
+
+class FixedTetracubes:
+    """Deterministic tetracube source for tests."""
 
     def __init__(self, kind: TetracubeKind) -> None:
         self._kind = kind
@@ -17,31 +21,32 @@ class FixedPieces:
 
 
 def make_session() -> GameSession:
-    return GameSession(piece_source=FixedPieces(TetracubeKind.O))
+    return GameSession(tetracube_source=FixedTetracubes(TetracubeKind.O))
 
 
-def test_spawns_an_o_piece_at_the_top_centre_of_the_board() -> None:
+def test_spawns_an_o_tetracube_at_the_top_centre_of_the_board() -> None:
     snapshot = make_session().snapshot()
 
     assert snapshot.board_width == 5
     assert snapshot.board_depth == 5
     assert snapshot.board_height == 12
-    assert snapshot.active_piece is not None
-    assert snapshot.active_piece.kind is TetracubeKind.O
-    assert snapshot.active_piece.cells == frozenset(
-        {
-            (1, 1, 11),
-            (2, 1, 11),
-            (1, 2, 11),
-            (2, 2, 11),
-        }
-    )
+    assert snapshot.active_tetracube is not None
+    assert snapshot.active_tetracube.kind is TetracubeKind.O
+    assert snapshot.active_tetracube.cells == O_SPAWN_CELLS
     assert snapshot.game_over is False
     assert snapshot.end_reason is None
     assert snapshot.locked_cubes == frozenset()
 
 
-def test_tick_moves_the_active_piece_down_one_level_per_fall_interval() -> None:
+def test_default_session_spawns_a_four_cube_tetracube() -> None:
+    snapshot = GameSession().snapshot()
+
+    assert snapshot.active_tetracube is not None
+    assert len(snapshot.active_tetracube.cells) == 4
+    assert snapshot.game_over is False
+
+
+def test_tick_moves_the_active_tetracube_down_one_layer_per_fall_interval() -> None:
     session = make_session()
 
     session.tick(599)
@@ -54,7 +59,7 @@ def test_tick_moves_the_active_piece_down_one_level_per_fall_interval() -> None:
     assert _active_z(session) == 8
 
 
-def test_move_shifts_the_active_piece_on_the_horizontal_plane_in_four_directions() -> None:
+def test_move_shifts_the_active_tetracube_on_the_horizontal_plane_in_four_directions() -> None:
     session = make_session()
 
     assert session.move(1, 0) is True
@@ -69,12 +74,10 @@ def test_move_shifts_the_active_piece_on_the_horizontal_plane_in_four_directions
 
     assert session.move(-1, 0) is True
     assert session.move(0, -1) is True
-    assert _active_cells(session) == frozenset(
-        {(1, 1, 11), (2, 1, 11), (1, 2, 11), (2, 2, 11)}
-    )
+    assert _active_cells(session) == O_SPAWN_CELLS
 
 
-def test_move_blocked_by_a_board_wall_leaves_the_piece_in_place() -> None:
+def test_move_blocked_by_a_board_wall_leaves_the_tetracube_in_place() -> None:
     expected_at_edge = {
         (1, 0): frozenset({(3, 1, 11), (4, 1, 11), (3, 2, 11), (4, 2, 11)}),
         (-1, 0): frozenset({(0, 1, 11), (1, 1, 11), (0, 2, 11), (1, 2, 11)}),
@@ -92,7 +95,7 @@ def test_move_blocked_by_a_board_wall_leaves_the_piece_in_place() -> None:
         assert _active_cells(session) == expected_cells
 
 
-def test_hard_drop_locks_the_piece_on_the_floor_and_spawns_the_next_piece() -> None:
+def test_hard_drop_locks_the_tetracube_on_the_floor_and_spawns_the_next_tetracube() -> None:
     session = make_session()
 
     session.hard_drop()
@@ -107,14 +110,12 @@ def test_hard_drop_locks_the_piece_on_the_floor_and_spawns_the_next_piece() -> N
         }
     )
     assert snapshot.game_over is False
-    assert snapshot.active_piece is not None
-    assert snapshot.active_piece.kind is TetracubeKind.O
-    assert snapshot.active_piece.cells == frozenset(
-        {(1, 1, 11), (2, 1, 11), (1, 2, 11), (2, 2, 11)}
-    )
+    assert snapshot.active_tetracube is not None
+    assert snapshot.active_tetracube.kind is TetracubeKind.O
+    assert snapshot.active_tetracube.cells == O_SPAWN_CELLS
 
 
-def test_natural_fall_locks_the_piece_once_it_cannot_fall_further() -> None:
+def test_natural_fall_locks_the_tetracube_once_it_cannot_fall_further() -> None:
     session = make_session()
 
     session.tick(11 * 600)
@@ -124,14 +125,14 @@ def test_natural_fall_locks_the_piece_once_it_cannot_fall_further() -> None:
 
     snapshot = session.snapshot()
     assert snapshot.game_over is False
-    assert snapshot.active_piece is not None
+    assert snapshot.active_tetracube is not None
     assert _active_z(session) == 11
     assert _locked_cells(snapshot) == frozenset(
         {(1, 1, 0), (2, 1, 0), (1, 2, 0), (2, 2, 0)}
     )
 
 
-def test_topping_out_ends_the_game_when_the_next_piece_cannot_spawn() -> None:
+def test_topping_out_ends_the_game_when_the_next_tetracube_cannot_spawn() -> None:
     session = make_session()
 
     for _ in range(11):
@@ -143,7 +144,7 @@ def test_topping_out_ends_the_game_when_the_next_piece_cannot_spawn() -> None:
     game_over = session.snapshot()
     assert game_over.game_over is True
     assert game_over.end_reason is EndReason.TOP_OUT
-    assert game_over.active_piece is None
+    assert game_over.active_tetracube is None
     assert len(game_over.locked_cubes) == 12 * 4
 
     session.tick(600)
@@ -152,7 +153,7 @@ def test_topping_out_ends_the_game_when_the_next_piece_cannot_spawn() -> None:
     assert session.snapshot() == game_over
 
 
-def test_move_blocked_by_locked_cubes_leaves_the_piece_in_place() -> None:
+def test_move_blocked_by_locked_cubes_leaves_the_tetracube_in_place() -> None:
     session = make_session()
 
     # Left tower: x 0..1, y 1..2, z 0..2.
@@ -184,25 +185,23 @@ def test_snapshot_is_read_only_and_does_not_change_with_the_session() -> None:
     session.hard_drop()
 
     assert snapshot.locked_cubes == frozenset()
-    assert snapshot.active_piece is not None
-    assert snapshot.active_piece.cells == frozenset(
-        {(1, 1, 11), (2, 1, 11), (1, 2, 11), (2, 2, 11)}
-    )
+    assert snapshot.active_tetracube is not None
+    assert snapshot.active_tetracube.cells == O_SPAWN_CELLS
     with pytest.raises(AttributeError):
         snapshot.game_over = True  # type: ignore[misc]
-    assert snapshot.active_piece is not None
+    assert snapshot.active_tetracube is not None
     with pytest.raises(AttributeError):
-        snapshot.active_piece.anchor = (0, 0, 0)  # type: ignore[misc]
+        snapshot.active_tetracube.anchor = (0, 0, 0)  # type: ignore[misc]
 
 
 def _active_cells(session: GameSession) -> frozenset[tuple[int, int, int]]:
-    active = session.snapshot().active_piece
+    active = session.snapshot().active_tetracube
     assert active is not None
     return active.cells
 
 
 def _active_z(session: GameSession) -> int:
-    active = session.snapshot().active_piece
+    active = session.snapshot().active_tetracube
     assert active is not None
     assert len(active.cells) == 4
     assert all(z == active.anchor[2] for _, _, z in active.cells)
