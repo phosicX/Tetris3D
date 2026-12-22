@@ -50,12 +50,12 @@ from tetris3d.rules.modes import (
     parse_time_limit_seconds,
 )
 from tetris3d.rules.save import (
-    ALL_COMBOS,
+    ALL_COMBINATIONS,
     GameRecord,
     SaveError,
     SaveStore,
     ScoreEntry,
-    combo_id,
+    combination_id,
     default_save_path,
 )
 from tetris3d.rules.shapes import SHAPES, Cell, TetracubeKind
@@ -1022,7 +1022,7 @@ class GameController(Entity):
         modes = (GameMode.ENDLESS, GameMode.TIMED)
         for row, difficulty in enumerate(difficulties):
             for column, mode in enumerate(modes):
-                key = combo_id(mode, difficulty)
+                key = combination_id(mode, difficulty)
                 left = column_lefts[column]
                 top = row_tops[row]
                 Entity(
@@ -1075,8 +1075,8 @@ class GameController(Entity):
             f"最长存活 {_format_elapsed(stats.longest_survival_ms)}    "
             f"最高连击 x{stats.max_combo}"
         )
-        for mode, difficulty in ALL_COMBOS:
-            key = combo_id(mode, difficulty)
+        for mode, difficulty in ALL_COMBINATIONS:
+            key = combination_id(mode, difficulty)
             best = self._save_store.best_for(mode, difficulty)
             self._leaderboard_best_texts[key].text = (
                 f"{MODE_LABELS[mode]} · {DIFFICULTY_LABELS[difficulty]}    "
@@ -1166,6 +1166,26 @@ class GameController(Entity):
         directory = self._save_store.path.parent
         return directory if directory.is_dir() else Path.home()
 
+    def _apply_save_file_operation(
+        self,
+        path: Path,
+        *,
+        operation: Callable[[Path], None],
+        action: str,
+    ) -> bool:
+        try:
+            operation(path)
+        except (SaveError, OSError) as exc:
+            title = f"{action}失败"
+            self._set_save_status(f"{title}：{path.name}", WARNING_COLOR)
+            print(f"Tetris3D: {title}：{exc}")
+            _show_error(title, str(exc))
+            return False
+        self._set_save_status(
+            f"已{action}存档：{path.name}", ACCENT_COLOR
+        )
+        return True
+
     def _import_save_from_dialog(self) -> None:
         source = _choose_import_file(self._save_dialog_directory())
         if source is None:
@@ -1173,19 +1193,13 @@ class GameController(Entity):
         if not _confirm_import_overwrite(source):
             self._set_save_status("已取消导入存档。", MUTED_TEXT_COLOR)
             return
-        try:
-            self._save_store.import_from(source)
-        except (SaveError, OSError) as exc:
-            self._set_save_status(
-                f"导入失败：{source.name}", WARNING_COLOR
-            )
-            print(f"Tetris3D: 导入存档失败：{exc}")
-            _show_error("导入失败", str(exc))
+        if not self._apply_save_file_operation(
+            source,
+            operation=self._save_store.import_from,
+            action="导入",
+        ):
             return
         self._refresh_leaderboard()
-        self._set_save_status(
-            f"已导入存档：{source.name}", ACCENT_COLOR
-        )
 
     def _export_save_to_dialog(self) -> None:
         target = _choose_export_file(
@@ -1193,17 +1207,10 @@ class GameController(Entity):
         )
         if target is None:
             return
-        try:
-            self._save_store.export_to(target)
-        except (SaveError, OSError) as exc:
-            self._set_save_status(
-                f"导出失败：{target.name}", WARNING_COLOR
-            )
-            print(f"Tetris3D: 导出存档失败：{exc}")
-            _show_error("导出失败", str(exc))
-            return
-        self._set_save_status(
-            f"已导出存档：{target.name}", ACCENT_COLOR
+        self._apply_save_file_operation(
+            target,
+            operation=self._save_store.export_to,
+            action="导出",
         )
 
     def _select_pending_difficulty(self, difficulty: Difficulty) -> None:

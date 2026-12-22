@@ -11,10 +11,10 @@ from tetris3d.rules.difficulty import Difficulty
 from tetris3d.rules.game import GameSession
 from tetris3d.rules.modes import GameMode
 from tetris3d.rules.save import (
-    ALL_COMBOS,
+    ALL_COMBINATIONS,
     DEFAULT_KEY_BINDINGS,
     DEFAULT_SETTINGS,
-    TOP_SCORES_PER_COMBO,
+    TOP_SCORES_PER_COMBINATION,
     GameRecord,
     SaveError,
     SaveValidationError,
@@ -58,7 +58,7 @@ def test_missing_save_file_yields_default_store(tmp_path: Path) -> None:
 
     assert store.settings == dict(DEFAULT_SETTINGS)
     assert store.key_bindings == dict(DEFAULT_KEY_BINDINGS)
-    for mode, difficulty in ALL_COMBOS:
+    for mode, difficulty in ALL_COMBINATIONS:
         assert store.leaderboard(mode, difficulty) == ()
         best = store.best_for(mode, difficulty)
         assert best.high_score == 0
@@ -115,7 +115,7 @@ def test_record_game_keeps_the_top_five_sorted_with_full_entry_details(
         )
 
     board = store.leaderboard(GameMode.ENDLESS, Difficulty.NORMAL)
-    assert len(board) == TOP_SCORES_PER_COMBO == 5
+    assert len(board) == TOP_SCORES_PER_COMBINATION == 5
     assert [entry.score for entry in board] == [900, 900, 800, 700, 450]
     # Equal scores keep the earlier entry ahead of the later one.
     assert board[0].cleared_layers == 6
@@ -128,7 +128,7 @@ def test_record_game_keeps_the_top_five_sorted_with_full_entry_details(
     assert ranks[0] == 1
     assert ranks[6] is None
     assert ranks[-1] == 3
-    for mode, difficulty in ALL_COMBOS:
+    for mode, difficulty in ALL_COMBINATIONS:
         if (mode, difficulty) != (GameMode.ENDLESS, Difficulty.NORMAL):
             assert store.leaderboard(mode, difficulty) == ()
 
@@ -560,7 +560,7 @@ def _unknown_action(payload: dict[str, Any]) -> None:
 
 
 def _missing_combo_best(payload: dict[str, Any]) -> None:
-    del payload["stats"]["by_combo"]["timed:hard"]
+    del payload["stats"]["by_combination"]["timed:hard"]
 
 
 def _extra_top_level_key(payload: dict[str, Any]) -> None:

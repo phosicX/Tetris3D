@@ -12,17 +12,19 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
+from tetris3d.camera import (
+    DEFAULT_SENSITIVITY,
+    MAX_SENSITIVITY,
+    MIN_SENSITIVITY,
+)
 from tetris3d.rules.difficulty import Difficulty
 from tetris3d.rules.game import GameSnapshot
 from tetris3d.rules.modes import GameMode
 
 SAVE_VERSION: Final[int] = 1
-TOP_SCORES_PER_COMBO: Final[int] = 5
+TOP_SCORES_PER_COMBINATION: Final[int] = 5
 SAVE_DIRECTORY_NAME: Final[str] = "Tetris3D"
 SAVE_FILENAME: Final[str] = "save.json"
-MIN_MOUSE_SENSITIVITY: Final[float] = 0.2
-MAX_MOUSE_SENSITIVITY: Final[float] = 3.0
-DEFAULT_MOUSE_SENSITIVITY: Final[float] = 1.0
 DEFAULT_MASTER_VOLUME: Final[float] = 0.8
 
 # Settings are stored now so later settings screens can build on them. Their
@@ -32,7 +34,7 @@ DEFAULT_SETTINGS: Final[Mapping[str, object]] = MappingProxyType(
         "ghost_piece": True,
         "next_preview": True,
         "show_timer": True,
-        "mouse_sensitivity": DEFAULT_MOUSE_SENSITIVITY,
+        "mouse_sensitivity": DEFAULT_SENSITIVITY,
         "sound_enabled": True,
         "master_volume": DEFAULT_MASTER_VOLUME,
         "fullscreen": False,
@@ -75,10 +77,10 @@ _STAT_KEYS: Final[frozenset[str]] = frozenset(
         "total_cleared_layers",
         "longest_survival_ms",
         "max_combo",
-        "by_combo",
+        "by_combination",
     }
 )
-_COMBO_BEST_KEYS: Final[frozenset[str]] = frozenset(
+_COMBINATION_BEST_KEYS: Final[frozenset[str]] = frozenset(
     {"high_score", "max_combo"}
 )
 _SAVE_KEYS: Final[frozenset[str]] = frozenset(
@@ -119,7 +121,7 @@ class ScoreEntry:
 
 
 @dataclass(frozen=True)
-class ComboBest:
+class CombinationBest:
     """All-time bests for one 模式 × 难度 combination."""
 
     high_score: int = 0
@@ -134,7 +136,7 @@ class Stats:
     total_cleared_layers: int
     longest_survival_ms: int
     max_combo: int
-    best_by_combo: Mapping[str, ComboBest]
+    best_by_combination: Mapping[str, CombinationBest]
 
 
 @dataclass(frozen=True)
@@ -168,18 +170,18 @@ class _SaveData:
     stats: Stats
 
 
-ALL_COMBOS: Final[tuple[tuple[GameMode, Difficulty], ...]] = tuple(
+ALL_COMBINATIONS: Final[tuple[tuple[GameMode, Difficulty], ...]] = tuple(
     (mode, difficulty) for mode in GameMode for difficulty in Difficulty
 )
 
 
-def combo_id(mode: GameMode, difficulty: Difficulty) -> str:
+def combination_id(mode: GameMode, difficulty: Difficulty) -> str:
     """Return the save-file key for a 模式 × 难度 combination."""
     return f"{GameMode(mode).value}:{Difficulty(difficulty).value}"
 
 
-ALL_COMBO_IDS: Final[tuple[str, ...]] = tuple(
-    combo_id(mode, difficulty) for mode, difficulty in ALL_COMBOS
+ALL_COMBINATION_IDS: Final[tuple[str, ...]] = tuple(
+    combination_id(mode, difficulty) for mode, difficulty in ALL_COMBINATIONS
 )
 
 
@@ -194,8 +196,11 @@ def _local_now() -> datetime:
     return datetime.now().astimezone()
 
 
-def _empty_best_by_combo() -> dict[str, ComboBest]:
-    return {combo: ComboBest() for combo in ALL_COMBO_IDS}
+def _empty_best_by_combination() -> dict[str, CombinationBest]:
+    return {
+        combination: CombinationBest()
+        for combination in ALL_COMBINATION_IDS
+    }
 
 
 def _default_stats() -> Stats:
@@ -204,7 +209,7 @@ def _default_stats() -> Stats:
         total_cleared_layers=0,
         longest_survival_ms=0,
         max_combo=0,
-        best_by_combo=_empty_best_by_combo(),
+        best_by_combination=_empty_best_by_combination(),
     )
 
 
@@ -212,7 +217,9 @@ def _default_data() -> _SaveData:
     return _SaveData(
         settings=dict(DEFAULT_SETTINGS),
         key_bindings=dict(DEFAULT_KEY_BINDINGS),
-        leaderboards={combo: () for combo in ALL_COMBO_IDS},
+        leaderboards={
+            combination: () for combination in ALL_COMBINATION_IDS
+        },
         stats=_default_stats(),
     )
 
@@ -270,10 +277,10 @@ def _parse_settings(value: object) -> dict[str, object]:
     sensitivity = _require_number(
         raw["mouse_sensitivity"], "设置 mouse_sensitivity"
     )
-    if not MIN_MOUSE_SENSITIVITY <= sensitivity <= MAX_MOUSE_SENSITIVITY:
+    if not MIN_SENSITIVITY <= sensitivity <= MAX_SENSITIVITY:
         raise SaveValidationError(
             "设置 mouse_sensitivity 必须在 "
-            f"{MIN_MOUSE_SENSITIVITY} 到 {MAX_MOUSE_SENSITIVITY} 之间。"
+            f"{MIN_SENSITIVITY} 到 {MAX_SENSITIVITY} 之间。"
         )
     volume = _require_number(raw["master_volume"], "设置 master_volume")
     if not 0.0 <= volume <= 1.0:
@@ -331,52 +338,58 @@ def _parse_score_entry(value: object, what: str) -> ScoreEntry:
 
 def _parse_leaderboards(value: object) -> dict[str, tuple[ScoreEntry, ...]]:
     raw = _require_mapping(value, "排行榜")
-    _require_exact_keys(raw, frozenset(ALL_COMBO_IDS), "排行榜")
+    _require_exact_keys(raw, frozenset(ALL_COMBINATION_IDS), "排行榜")
     parsed: dict[str, tuple[ScoreEntry, ...]] = {}
-    for combo in ALL_COMBO_IDS:
-        entries_value = raw[combo]
+    for combination in ALL_COMBINATION_IDS:
+        entries_value = raw[combination]
         if not isinstance(entries_value, list):
-            raise SaveValidationError(f"排行榜 {combo} 必须是数组。")
-        if len(entries_value) > TOP_SCORES_PER_COMBO:
+            raise SaveValidationError(f"排行榜 {combination} 必须是数组。")
+        if len(entries_value) > TOP_SCORES_PER_COMBINATION:
             raise SaveValidationError(
-                f"排行榜 {combo} 最多保存 {TOP_SCORES_PER_COMBO} 条记录。"
+                f"排行榜 {combination} 最多保存 "
+                f"{TOP_SCORES_PER_COMBINATION} 条记录。"
             )
         entries = tuple(
-            _parse_score_entry(item, f"排行榜 {combo}[{index}]")
+            _parse_score_entry(item, f"排行榜 {combination}[{index}]")
             for index, item in enumerate(entries_value)
         )
         for earlier, later in zip(entries, entries[1:]):
             if earlier.score < later.score:
                 raise SaveValidationError(
-                    f"排行榜 {combo} 必须按分数从高到低排列。"
+                    f"排行榜 {combination} 必须按分数从高到低排列。"
                 )
-        parsed[combo] = entries
+        parsed[combination] = entries
     return parsed
 
 
 def _parse_stats(value: object) -> Stats:
     raw = _require_mapping(value, "统计")
     _require_exact_keys(raw, _STAT_KEYS, "统计")
-    by_combo_raw = _require_mapping(raw["by_combo"], "统计 by_combo")
-    _require_exact_keys(
-        by_combo_raw, frozenset(ALL_COMBO_IDS), "统计 by_combo"
+    by_combination_raw = _require_mapping(
+        raw["by_combination"], "统计 by_combination"
     )
-    best_by_combo: dict[str, ComboBest] = {}
-    for combo in ALL_COMBO_IDS:
+    _require_exact_keys(
+        by_combination_raw, frozenset(ALL_COMBINATION_IDS), "统计 by_combination"
+    )
+    best_by_combination: dict[str, CombinationBest] = {}
+    for combination in ALL_COMBINATION_IDS:
         entry = _require_mapping(
-            by_combo_raw[combo], f"统计 by_combo {combo}"
+            by_combination_raw[combination],
+            f"统计 by_combination {combination}",
         )
         _require_exact_keys(
-            entry, _COMBO_BEST_KEYS, f"统计 by_combo {combo}"
+            entry,
+            _COMBINATION_BEST_KEYS,
+            f"统计 by_combination {combination}",
         )
-        best_by_combo[combo] = ComboBest(
+        best_by_combination[combination] = CombinationBest(
             high_score=_require_non_negative_int(
                 entry["high_score"],
-                f"统计 by_combo {combo}.high_score",
+                f"统计 by_combination {combination}.high_score",
             ),
             max_combo=_require_non_negative_int(
                 entry["max_combo"],
-                f"统计 by_combo {combo}.max_combo",
+                f"统计 by_combination {combination}.max_combo",
             ),
         )
     return Stats(
@@ -390,7 +403,7 @@ def _parse_stats(value: object) -> Stats:
             raw["longest_survival_ms"], "统计 longest_survival_ms"
         ),
         max_combo=_require_non_negative_int(raw["max_combo"], "统计 max_combo"),
-        best_by_combo=best_by_combo,
+        best_by_combination=best_by_combination,
     )
 
 
@@ -438,25 +451,27 @@ def _data_to_payload(data: _SaveData) -> dict[str, object]:
             for action in DEFAULT_KEY_BINDINGS
         },
         "leaderboards": {
-            combo: [
+            combination: [
                 _score_entry_to_payload(entry)
-                for entry in data.leaderboards[combo]
+                for entry in data.leaderboards[combination]
             ]
-            for combo in ALL_COMBO_IDS
+            for combination in ALL_COMBINATION_IDS
         },
         "stats": {
             "total_games": data.stats.total_games,
             "total_cleared_layers": data.stats.total_cleared_layers,
             "longest_survival_ms": data.stats.longest_survival_ms,
             "max_combo": data.stats.max_combo,
-            "by_combo": {
-                combo: {
-                    "high_score": data.stats.best_by_combo[
-                        combo
+            "by_combination": {
+                combination: {
+                    "high_score": data.stats.best_by_combination[
+                        combination
                     ].high_score,
-                    "max_combo": data.stats.best_by_combo[combo].max_combo,
+                    "max_combo": data.stats.best_by_combination[
+                        combination
+                    ].max_combo,
                 }
-                for combo in ALL_COMBO_IDS
+                for combination in ALL_COMBINATION_IDS
             },
         },
     }
@@ -558,16 +573,20 @@ class SaveStore:
     def stats(self) -> Stats:
         return replace(
             self._data.stats,
-            best_by_combo=dict(self._data.stats.best_by_combo),
+            best_by_combination=dict(self._data.stats.best_by_combination),
         )
 
     def leaderboard(
         self, mode: GameMode, difficulty: Difficulty
     ) -> tuple[ScoreEntry, ...]:
-        return self._data.leaderboards[combo_id(mode, difficulty)]
+        return self._data.leaderboards[combination_id(mode, difficulty)]
 
-    def best_for(self, mode: GameMode, difficulty: Difficulty) -> ComboBest:
-        return self._data.stats.best_by_combo[combo_id(mode, difficulty)]
+    def best_for(
+        self, mode: GameMode, difficulty: Difficulty
+    ) -> CombinationBest:
+        return self._data.stats.best_by_combination[
+            combination_id(mode, difficulty)
+        ]
 
     def update_settings(self, changes: Mapping[str, object]) -> None:
         merged = {**self._data.settings, **dict(changes)}
@@ -597,7 +616,7 @@ class SaveStore:
         max_combo = _require_non_negative_int(
             result.max_combo, "成绩 max_combo"
         )
-        key = combo_id(mode, difficulty)
+        key = combination_id(mode, difficulty)
         entry = ScoreEntry(
             score=score,
             cleared_layers=cleared,
@@ -606,7 +625,7 @@ class SaveStore:
         )
         entries = [*self._data.leaderboards[key], entry]
         entries.sort(key=lambda item: item.score, reverse=True)
-        top = tuple(entries[:TOP_SCORES_PER_COMBO])
+        top = tuple(entries[:TOP_SCORES_PER_COMBINATION])
         rank = next(
             (
                 position
@@ -617,16 +636,16 @@ class SaveStore:
         )
 
         stats = self._data.stats
-        previous_best = stats.best_by_combo[key]
+        previous_best = stats.best_by_combination[key]
         updated_stats = replace(
             stats,
             total_games=stats.total_games + 1,
             total_cleared_layers=stats.total_cleared_layers + cleared,
             longest_survival_ms=max(stats.longest_survival_ms, survival),
             max_combo=max(stats.max_combo, max_combo),
-            best_by_combo={
-                **stats.best_by_combo,
-                key: ComboBest(
+            best_by_combination={
+                **stats.best_by_combination,
+                key: CombinationBest(
                     high_score=max(previous_best.high_score, score),
                     max_combo=max(previous_best.max_combo, max_combo),
                 ),
