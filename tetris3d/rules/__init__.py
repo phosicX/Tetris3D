@@ -1,0 +1,1 @@
+"""Ursina-independent game rules."""
