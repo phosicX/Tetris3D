@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+import os
+from collections.abc import Callable, Mapping
+from enum import StrEnum
+from pathlib import Path
 
 from panda3d.core import NodePath, Point3, Vec3
 from ursina import (
@@ -9,6 +12,7 @@ from ursina import (
     InputField,
     Text,
     Ursina,
+    application,
     camera,
     color,
     destroy,
@@ -26,14 +30,15 @@ from tetris3d.rules.game import (
     BOARD_WIDTH,
     EndReason,
     GameSession,
+    GameSnapshot,
     RotationAxis,
 )
 from tetris3d.rules.modes import (
     GameMode,
-    TIME_LIMIT_ERROR,
+    MAX_TIME_LIMIT_SECONDS,
+    MIN_TIME_LIMIT_SECONDS,
     TIME_LIMIT_PRESETS_SECONDS,
     parse_time_limit_seconds,
-    validate_time_limit_seconds,
 )
 from tetris3d.rules.shapes import SHAPES, Cell, TetracubeKind
 
@@ -41,39 +46,70 @@ WINDOW_SIZE = (1280, 720)
 CELL_SCALE = 0.92
 PREVIEW_SCALE = 0.6
 PREVIEW_POSITION = (-6.5, 11.0, 0.0)
-DIFFICULTY_OPTIONS: dict[Difficulty, tuple[str, str, float]] = {
-    Difficulty.EASY: ("1", "EASY", 0.55),
-    Difficulty.NORMAL: ("2", "NORMAL", 0.68),
-    Difficulty.HARD: ("3", "HARD", 0.81),
-}
-DIFFICULTY_KEYS = {
-    shortcut: difficulty
-    for difficulty, (shortcut, _, _) in DIFFICULTY_OPTIONS.items()
-}
-DIFFICULTY_LABELS = {
-    difficulty: label
-    for difficulty, (_, label, _) in DIFFICULTY_OPTIONS.items()
-}
-_TIME_PRESET_BUTTON_LAYOUT = (
-    ("4", 0.61, 0.075),
-    ("5", 0.69, 0.075),
-    ("6", 0.77, 0.075),
-    ("7", 0.85, 0.075),
+CJK_FONT_CANDIDATES = (
+    "simhei.ttf",
+    "msyh.ttc",
+    "msyhbd.ttc",
+    "simsun.ttc",
 )
-TIME_BUTTON_OPTIONS: tuple[
-    tuple[int | None, str, str, float, float], ...
-] = ((None, "0", "ENDLESS", 0.49, 0.12),) + tuple(
-    (seconds, shortcut, f"{seconds}s", x_position, width)
-    for seconds, (shortcut, x_position, width) in zip(
+
+BUTTON_COLOR = color.rgba32(25, 46, 72, 230)
+BUTTON_ACTIVE_COLOR = color.rgba32(70, 140, 210, 240)
+BUTTON_HOVER_COLOR = color.rgba32(55, 100, 150, 250)
+BUTTON_TEXT_COLOR = color.rgba32(220, 238, 255, 245)
+TEXT_COLOR = color.rgba32(220, 238, 255, 240)
+MUTED_TEXT_COLOR = color.rgba32(170, 200, 230, 225)
+ACCENT_COLOR = color.rgba32(115, 205, 255, 255)
+WARNING_COLOR = color.rgba32(255, 125, 135, 255)
+PAUSE_COLOR = color.rgba32(255, 214, 110, 255)
+
+DIFFICULTY_LABELS = {
+    Difficulty.EASY: "简单",
+    Difficulty.NORMAL: "普通",
+    Difficulty.HARD: "困难",
+}
+DIFFICULTY_BUTTONS = (
+    (Difficulty.EASY, "1", -0.18),
+    (Difficulty.NORMAL, "2", 0.0),
+    (Difficulty.HARD, "3", 0.18),
+)
+MODE_LABELS = {
+    GameMode.ENDLESS: "无尽模式",
+    GameMode.TIMED: "限时模式",
+}
+MODE_BUTTONS = (
+    (GameMode.ENDLESS, "0", -0.11),
+    (GameMode.TIMED, "9", 0.11),
+)
+END_REASON_LABELS = {
+    EndReason.TOP_OUT: "顶出",
+    EndReason.TIME_UP: "时间到",
+}
+TETRACUBE_LABELS = {
+    TetracubeKind.I: "I 型",
+    TetracubeKind.O: "O 型",
+    TetracubeKind.T: "T 型",
+    TetracubeKind.L: "L 型",
+    TetracubeKind.S: "S 型",
+    TetracubeKind.W: "W 型",
+    TetracubeKind.V: "V 型",
+    TetracubeKind.REVERSED_V: "反 V 型",
+}
+PRESET_OPTIONS = tuple(
+    zip(
         TIME_LIMIT_PRESETS_SECONDS,
-        _TIME_PRESET_BUTTON_LAYOUT,
+        ("4", "5", "6", "7"),
+        (-0.27, -0.09, 0.09, 0.27),
         strict=True,
     )
 )
-TIME_KEYS = {
-    shortcut: duration
-    for duration, shortcut, _, _, _ in TIME_BUTTON_OPTIONS
-}
+CUSTOM_TIME_ERROR = (
+    f"时长必须是 {MIN_TIME_LIMIT_SECONDS} 到 "
+    f"{MAX_TIME_LIMIT_SECONDS} 之间的整数秒"
+)
+CUSTOM_TIME_HINT = (
+    f"{MIN_TIME_LIMIT_SECONDS}-{MAX_TIME_LIMIT_SECONDS} 的整数"
+)
 
 SHAPE_COLORS = {
     TetracubeKind.I: color.rgba32(80, 220, 255),
@@ -87,6 +123,30 @@ SHAPE_COLORS = {
 }
 
 type CubeEntity = tuple[Entity, TetracubeKind]
+
+
+class _View(StrEnum):
+    MAIN_MENU = "main_menu"
+    SETUP = "setup"
+    PLAYING = "playing"
+    PAUSED = "paused"
+    PAUSE_SETTINGS = "pause_settings"
+    RESULT = "result"
+
+
+def _configure_fonts() -> None:
+    windows_fonts = (
+        Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+    )
+    for font_name in CJK_FONT_CANDIDATES:
+        if (windows_fonts / font_name).exists():
+            application.fonts_folder = windows_fonts
+            Text.default_font = font_name
+            return
+    print(
+        "Tetris3D: 未找到可用的简体中文字体；请安装 "
+        + "、".join(CJK_FONT_CANDIDATES)
+    )
 
 
 def _format_clock(total_seconds: int) -> str:
@@ -156,46 +216,59 @@ def _sync_cubes(
 
 
 class GameController(Entity):
-    """Owns the Ursina entities and feeds input/time to a GameSession."""
+    """Owns the Ursina entities and drives the full Chinese game flow."""
 
     def __init__(
         self,
-        session: GameSession,
+        session: GameSession | None = None,
         *,
         difficulty_curves: Mapping[Difficulty, FallSpeedCurve] | None = None,
     ) -> None:
+        _configure_fonts()
         super().__init__(parent=scene)
-        self.session = session
+        self.session = session or GameSession()
         self._difficulty_curves = difficulty_curves
-        snapshot = session.snapshot()
-        self._selected_mode = snapshot.mode
-        self._selected_duration_seconds = snapshot.duration_seconds
+        snapshot = self.session.snapshot()
+        self._pending_difficulty = snapshot.difficulty
+        self._pending_mode = snapshot.mode
+        self._pending_duration_seconds: int | None = (
+            snapshot.duration_seconds
+            if snapshot.duration_seconds is not None
+            else TIME_LIMIT_PRESETS_SECONDS[0]
+        )
+        self._view = _View.MAIN_MENU
         self._locked_entities: dict[Cell, CubeEntity] = {}
         self._active_entities: dict[Cell, CubeEntity] = {}
         self._difficulty_buttons: dict[Difficulty, Button] = {}
-        self._time_buttons: dict[int | None, Button] = {}
+        self._mode_buttons: dict[GameMode, Button] = {}
+        self._preset_buttons: dict[int, Button] = {}
         self._preview_kind: TetracubeKind | None = None
         self._preview_cubes: list[Entity] = []
         self._elapsed_ms = 0.0
-        self._game_over_shown = False
         self._space_held = False
-        self._shown_difficulty: Difficulty | None = None
-        self._shown_time_choice: tuple[GameMode, int | None] | None = None
-        self._custom_input_was_running = False
         self._build_board()
         self._build_hud()
-        self._sync_visuals()
+        self._build_main_menu()
+        self._build_setup_panel()
+        self._build_pause_panel()
+        self._build_pause_settings_panel()
+        self._build_result_panel()
+        self._set_view(_View.MAIN_MENU)
+        self._refresh_setup_controls()
+        self._refresh_view()
 
     def update(self) -> None:
-        self.session.set_soft_drop(held_keys["left shift"] > 0)
         if not held_keys["space"]:
             self._space_held = False
+        if self._view is not _View.PLAYING:
+            return
+        self.session.set_soft_drop(held_keys["left shift"] > 0)
         self._elapsed_ms += time.dt * 1000.0
         whole_ms = int(self._elapsed_ms)
         if whole_ms > 0:
             self._elapsed_ms -= whole_ms
             self.session.tick(whole_ms)
-        self._sync_visuals()
+        self._refresh_view()
 
     def input(self, key: str) -> bool:
         if self._custom_time_input.active:
@@ -203,6 +276,63 @@ class GameController(Entity):
                 self._cancel_custom_time_input()
                 return True
             return False
+
+        if self._view is _View.MAIN_MENU:
+            if key in ("enter", "space"):
+                self._open_setup_screen()
+            else:
+                return False
+        elif self._view is _View.SETUP:
+            if not self._handle_setup_key(key):
+                return False
+        elif self._view is _View.PLAYING:
+            if not self._handle_gameplay_key(key):
+                return False
+        elif self._view is _View.PAUSED:
+            if key in ("p", "escape"):
+                self._resume_game()
+            else:
+                return False
+        elif self._view is _View.PAUSE_SETTINGS:
+            if key == "escape":
+                self._back_to_pause_menu()
+            else:
+                return False
+        elif self._view is _View.RESULT:
+            if key in ("enter", "space"):
+                self._restart_current_game()
+            elif key == "escape":
+                self._return_to_main_menu()
+            else:
+                return False
+        self._refresh_view()
+        return True
+
+    def _handle_setup_key(self, key: str) -> bool:
+        for difficulty, shortcut, _ in DIFFICULTY_BUTTONS:
+            if key == shortcut:
+                self._select_pending_difficulty(difficulty)
+                return True
+        if key == "0":
+            self._select_pending_mode(GameMode.ENDLESS)
+        elif key == "9":
+            self._select_pending_mode(GameMode.TIMED)
+        elif key in ("4", "5", "6", "7"):
+            for seconds, shortcut, _ in PRESET_OPTIONS:
+                if key == shortcut:
+                    self._select_pending_preset(seconds)
+                    break
+        elif key == "8":
+            self._focus_custom_time_input()
+        elif key == "enter":
+            self._start_from_setup()
+        elif key == "escape":
+            self._return_to_main_menu()
+        else:
+            return False
+        return True
+
+    def _handle_gameplay_key(self, key: str) -> bool:
         if key == "a":
             self.session.move(-1, 0)
         elif key == "d":
@@ -233,37 +363,525 @@ class GameController(Entity):
             self.session.rotate(RotationAxis.Y, 1)
         elif key == "c":
             self.session.hold()
-        elif key in DIFFICULTY_KEYS:
-            self.select_difficulty(DIFFICULTY_KEYS[key])
-        elif key in TIME_KEYS:
-            self.select_time_limit(TIME_KEYS[key])
-        elif key == "8":
-            self._focus_custom_time_input()
         elif key in ("p", "escape"):
-            self.session.toggle_pause()
+            if self.session.pause():
+                self._set_view(_View.PAUSED)
         else:
             return False
-        self._sync_visuals()
         return True
 
-    def select_difficulty(self, difficulty: Difficulty) -> None:
-        """Start a fresh game at ``difficulty`` in the selected mode."""
-        self._start_game(
-            difficulty=difficulty,
-            mode=self._selected_mode,
-            duration_seconds=self._selected_duration_seconds,
+    def _make_button(
+        self,
+        parent: Entity,
+        text: str,
+        position: tuple[float, float],
+        scale: tuple[float, float],
+        on_click: Callable[[], None],
+        *,
+        text_size: float = 1.0,
+    ) -> Button:
+        return Button(
+            text=text,
+            parent=parent,
+            position=position,
+            scale=scale,
+            color=BUTTON_COLOR,
+            highlight_color=BUTTON_HOVER_COLOR,
+            text_color=BUTTON_TEXT_COLOR,
+            text_size=text_size,
+            on_click=on_click,
         )
 
-    def select_time_limit(self, duration_seconds: int | None) -> None:
-        """Start a fresh endless or timed game with the selected duration."""
-        if duration_seconds is None:
-            mode = GameMode.ENDLESS
-        else:
-            duration_seconds = validate_time_limit_seconds(duration_seconds)
-            mode = GameMode.TIMED
+    def _make_panel(self, alpha: int) -> Entity:
+        panel = Entity(parent=camera.ui, enabled=False)
+        Entity(
+            parent=panel,
+            model="quad",
+            scale=(2, 1),
+            color=color.rgba32(7, 10, 19, alpha),
+            z=0.5,
+        )
+        return panel
+
+    def _build_main_menu(self) -> None:
+        self._main_menu_panel = self._make_panel(248)
+        Text(
+            text="三维俄罗斯方块",
+            parent=self._main_menu_panel,
+            origin=(0, 0),
+            position=(0, 0.24),
+            scale=3.2,
+            color=ACCENT_COLOR,
+        )
+        Text(
+            text="真三维 · 方块堆叠",
+            parent=self._main_menu_panel,
+            origin=(0, 0),
+            position=(0, 0.15),
+            scale=1.5,
+            color=MUTED_TEXT_COLOR,
+        )
+        self._make_button(
+            self._main_menu_panel,
+            "开始游戏",
+            (0, 0.0),
+            (0.28, 0.085),
+            self._open_setup_screen,
+            text_size=1.25,
+        )
+        Text(
+            text="按回车键或点击“开始游戏”进入模式与难度选择",
+            parent=self._main_menu_panel,
+            origin=(0, 0),
+            position=(0, -0.13),
+            scale=0.95,
+            color=MUTED_TEXT_COLOR,
+        )
+        Text(
+            text=(
+                "移动：A/D 左右，W/S 前后    旋转：Q/E、R/F、T/G\n"
+                "左 Shift 软降    空格 硬降    C 暂存    P/Esc 暂停"
+            ),
+            parent=self._main_menu_panel,
+            origin=(0, 0),
+            position=(0, -0.32),
+            scale=0.9,
+            color=MUTED_TEXT_COLOR,
+        )
+
+    def _build_setup_panel(self) -> None:
+        panel = self._make_panel(248)
+        self._setup_panel = panel
+        Text(
+            text="模式与难度",
+            parent=panel,
+            origin=(0, 0),
+            position=(0, 0.39),
+            scale=2.4,
+            color=ACCENT_COLOR,
+        )
+        Text(
+            text="难度",
+            parent=panel,
+            origin=(0, 0),
+            position=(0, 0.28),
+            scale=1.25,
+            color=TEXT_COLOR,
+        )
+        for difficulty, _, x_position in DIFFICULTY_BUTTONS:
+            self._difficulty_buttons[difficulty] = self._make_button(
+                panel,
+                DIFFICULTY_LABELS[difficulty],
+                (x_position, 0.19),
+                (0.16, 0.06),
+                lambda selected=difficulty: (
+                    self._select_pending_difficulty(selected)
+                ),
+                text_size=0.95,
+            )
+
+        Text(
+            text="模式",
+            parent=panel,
+            origin=(0, 0),
+            position=(0, 0.085),
+            scale=1.25,
+            color=TEXT_COLOR,
+        )
+        for mode, _, x_position in MODE_BUTTONS:
+            self._mode_buttons[mode] = self._make_button(
+                panel,
+                MODE_LABELS[mode],
+                (x_position, 0.005),
+                (0.20, 0.06),
+                lambda selected=mode: self._select_pending_mode(selected),
+                text_size=0.95,
+            )
+
+        self._setup_time_panel = Entity(parent=panel)
+        Text(
+            text="限时长度（秒）",
+            parent=self._setup_time_panel,
+            origin=(0, 0),
+            position=(0, -0.11),
+            scale=1.1,
+            color=TEXT_COLOR,
+        )
+        for seconds, _, x_position in PRESET_OPTIONS:
+            self._preset_buttons[seconds] = self._make_button(
+                self._setup_time_panel,
+                f"{seconds} 秒",
+                (x_position, -0.19),
+                (0.15, 0.055),
+                lambda selected=seconds: self._select_pending_preset(
+                    selected
+                ),
+                text_size=0.85,
+            )
+        Text(
+            text="自定义",
+            parent=self._setup_time_panel,
+            origin=(1, 0),
+            position=(-0.06, -0.275),
+            scale=0.95,
+            color=TEXT_COLOR,
+        )
+        self._custom_time_input = InputField(
+            default_value=str(self._pending_duration_seconds),
+            character_limit=8,
+            parent=self._setup_time_panel,
+            scale=(0.16, 0.055),
+            position=(0.08, -0.275),
+            color=BUTTON_COLOR,
+            text_color=BUTTON_TEXT_COLOR,
+            on_click=lambda: self._focus_custom_time_input(),
+        )
+        self._custom_time_input.submit_on = ["enter"]
+        self._custom_time_input.on_submit = self._confirm_custom_time_input
+        self._custom_time_input.on_value_changed = (
+            self._on_custom_duration_changed
+        )
+        Text(
+            text=CUSTOM_TIME_HINT,
+            parent=self._setup_time_panel,
+            origin=(-0.5, 0),
+            position=(0.19, -0.275),
+            scale=0.85,
+            color=MUTED_TEXT_COLOR,
+        )
+        self._make_button(
+            self._setup_time_panel,
+            "确定",
+            (0.42, -0.275),
+            (0.09, 0.05),
+            self._confirm_custom_time_input,
+            text_size=0.8,
+        )
+        self._setup_error_text = Text(
+            text=CUSTOM_TIME_ERROR,
+            parent=self._setup_time_panel,
+            origin=(0, 0),
+            position=(0, -0.335),
+            scale=0.85,
+            color=WARNING_COLOR,
+            enabled=False,
+        )
+        self._setup_endless_note = Text(
+            text="无尽模式没有时间限制，顶出即结束。",
+            parent=panel,
+            origin=(0, 0),
+            position=(0, -0.21),
+            scale=1.0,
+            color=MUTED_TEXT_COLOR,
+        )
+        self._make_button(
+            panel,
+            "开始游戏",
+            (-0.12, -0.405),
+            (0.20, 0.065),
+            self._start_from_setup,
+            text_size=1.0,
+        )
+        self._make_button(
+            panel,
+            "返回主菜单",
+            (0.12, -0.405),
+            (0.20, 0.065),
+            self._return_to_main_menu,
+            text_size=1.0,
+        )
+        Text(
+            text=(
+                "快捷键：1 / 2 / 3 难度   0 无尽   9 限时   "
+                "4-7 预设时长   8 自定义   回车开始   Esc 返回"
+            ),
+            parent=panel,
+            origin=(0, 0),
+            position=(0, -0.47),
+            scale=0.68,
+            color=MUTED_TEXT_COLOR,
+        )
+
+    def _build_pause_panel(self) -> None:
+        panel = self._make_panel(205)
+        self._pause_panel = panel
+        Text(
+            text="游戏暂停",
+            parent=panel,
+            origin=(0, 0),
+            position=(0, 0.28),
+            scale=2.4,
+            color=PAUSE_COLOR,
+        )
+        Text(
+            text="游戏与计时已冻结",
+            parent=panel,
+            origin=(0, 0),
+            position=(0, 0.205),
+            scale=1.0,
+            color=MUTED_TEXT_COLOR,
+        )
+        for label, y_position, callback in (
+            ("继续游戏", 0.09, self._resume_game),
+            ("重新开始", -0.01, self._restart_current_game),
+            ("设置", -0.11, self._open_pause_settings),
+            ("返回主菜单", -0.21, self._return_to_main_menu),
+        ):
+            self._make_button(
+                panel,
+                label,
+                (0, y_position),
+                (0.25, 0.06),
+                callback,
+                text_size=1.0,
+            )
+        Text(
+            text="按 P 或 Esc 继续游戏",
+            parent=panel,
+            origin=(0, 0),
+            position=(0, -0.36),
+            scale=0.85,
+            color=MUTED_TEXT_COLOR,
+        )
+
+    def _build_pause_settings_panel(self) -> None:
+        panel = self._make_panel(232)
+        self._pause_settings_panel = panel
+        Text(
+            text="设置",
+            parent=panel,
+            origin=(0, 0),
+            position=(0, 0.25),
+            scale=2.3,
+            color=ACCENT_COLOR,
+        )
+        Text(
+            text="设置界面将在后续版本中提供。",
+            parent=panel,
+            origin=(0, 0),
+            position=(0, 0.06),
+            scale=1.15,
+            color=TEXT_COLOR,
+        )
+        Text(
+            text="当前对局保持暂停。",
+            parent=panel,
+            origin=(0, 0),
+            position=(0, -0.03),
+            scale=0.95,
+            color=MUTED_TEXT_COLOR,
+        )
+        self._make_button(
+            panel,
+            "返回暂停菜单",
+            (0, -0.20),
+            (0.25, 0.065),
+            self._back_to_pause_menu,
+            text_size=1.0,
+        )
+
+    def _build_result_panel(self) -> None:
+        panel = self._make_panel(242)
+        self._result_panel = panel
+        Text(
+            text="本局结束",
+            parent=panel,
+            origin=(0, 0),
+            position=(0, 0.32),
+            scale=2.5,
+            color=ACCENT_COLOR,
+        )
+        self._result_reason_text = Text(
+            text="",
+            parent=panel,
+            origin=(0, 0),
+            position=(0, 0.225),
+            scale=1.25,
+            color=WARNING_COLOR,
+        )
+        self._result_stats_text = Text(
+            text="",
+            parent=panel,
+            origin=(-0.5, 0.5),
+            position=(-0.18, 0.13),
+            line_height=1.35,
+            scale=1.15,
+            color=TEXT_COLOR,
+        )
+        self._make_button(
+            panel,
+            "重新开始",
+            (-0.12, -0.27),
+            (0.21, 0.065),
+            self._restart_current_game,
+            text_size=1.0,
+        )
+        self._make_button(
+            panel,
+            "返回主菜单",
+            (0.12, -0.27),
+            (0.21, 0.065),
+            self._return_to_main_menu,
+            text_size=1.0,
+        )
+        Text(
+            text="按回车键重新开始，按 Esc 返回主菜单",
+            parent=panel,
+            origin=(0, 0),
+            position=(0, -0.38),
+            scale=0.78,
+            color=MUTED_TEXT_COLOR,
+        )
+
+    def _build_hud(self) -> None:
+        self._hud_root = Entity(parent=camera.ui)
+        self._stats_text = Text(
+            text="",
+            parent=self._hud_root,
+            origin=(-0.5, 0.5),
+            position=(-0.86, 0.45),
+            line_height=1.25,
+            scale=1.5,
+            color=TEXT_COLOR,
+        )
+        Text(
+            text=(
+                "移动：A/D 左右，W/S 前后    旋转：Q/E、R/F、T/G\n"
+                "左 Shift 软降    空格 硬降    C 暂存    P/Esc 暂停"
+            ),
+            parent=self._hud_root,
+            origin=(-0.5, 0.5),
+            position=(-0.86, -0.41),
+            line_height=1.2,
+            scale=0.85,
+            color=MUTED_TEXT_COLOR,
+        )
+        self._preview_root = Entity(
+            parent=self,
+            position=PREVIEW_POSITION,
+            rotation=(0, 35, 0),
+        )
+        self._preview_label = Text(
+            text="下一个方块",
+            parent=self._hud_root,
+            origin=(0, 0),
+            position=(0.60, 0.40),
+            scale=1.5,
+            color=MUTED_TEXT_COLOR,
+        )
+
+    def _set_view(self, view: _View) -> None:
+        self._view = view
+        self._main_menu_panel.enabled = view is _View.MAIN_MENU
+        self._setup_panel.enabled = view is _View.SETUP
+        self._pause_panel.enabled = view is _View.PAUSED
+        self._pause_settings_panel.enabled = view is _View.PAUSE_SETTINGS
+        self._result_panel.enabled = view is _View.RESULT
+        show_hud = view in (
+            _View.PLAYING,
+            _View.PAUSED,
+            _View.PAUSE_SETTINGS,
+        )
+        self._hud_root.enabled = show_hud
+        self._preview_root.enabled = show_hud
+        if view is not _View.SETUP:
+            self._custom_time_input.active = False
+
+    def _open_setup_screen(self) -> None:
+        self._setup_error_text.enabled = False
+        self._custom_time_input.active = False
+        self._set_view(_View.SETUP)
+        self._refresh_setup_controls()
+
+    def _select_pending_difficulty(self, difficulty: Difficulty) -> None:
+        self._pending_difficulty = difficulty
+        self._refresh_setup_controls()
+
+    def _select_pending_mode(self, mode: GameMode) -> None:
+        self._pending_mode = mode
+        self._setup_error_text.enabled = False
+        if mode is GameMode.TIMED:
+            self._pending_duration_seconds = self._duration_from_input()
+        self._refresh_setup_controls()
+
+    def _select_pending_preset(self, seconds: int) -> None:
+        self._pending_mode = GameMode.TIMED
+        self._pending_duration_seconds = seconds
+        self._custom_time_input.text = str(seconds)
+        self._setup_error_text.enabled = False
+        self._custom_time_input.active = False
+        self._refresh_setup_controls()
+
+    def _focus_custom_time_input(self) -> None:
+        self._pending_mode = GameMode.TIMED
+        self._setup_error_text.enabled = False
+        self._custom_time_input.active = True
+        self._refresh_setup_controls()
+
+    def _cancel_custom_time_input(self) -> None:
+        self._custom_time_input.active = False
+        self._setup_error_text.enabled = False
+
+    def _on_custom_duration_changed(self) -> None:
+        if self._pending_mode is not GameMode.TIMED:
+            return
+        self._pending_duration_seconds = self._duration_from_input()
+        if self._pending_duration_seconds is not None:
+            self._setup_error_text.enabled = False
+        self._refresh_setup_controls()
+
+    def _duration_from_input(self) -> int | None:
+        try:
+            return parse_time_limit_seconds(self._custom_time_input.text)
+        except ValueError:
+            return None
+
+    def _confirm_custom_time_input(self) -> None:
+        self._pending_mode = GameMode.TIMED
+        seconds = self._duration_from_input()
+        self._pending_duration_seconds = seconds
+        self._setup_error_text.enabled = seconds is None
+        self._custom_time_input.active = False
+        self._refresh_setup_controls()
+
+    def _refresh_setup_controls(self) -> None:
+        for difficulty, button in self._difficulty_buttons.items():
+            button.color = (
+                BUTTON_ACTIVE_COLOR
+                if difficulty is self._pending_difficulty
+                else BUTTON_COLOR
+            )
+        for mode, button in self._mode_buttons.items():
+            button.color = (
+                BUTTON_ACTIVE_COLOR
+                if mode is self._pending_mode
+                else BUTTON_COLOR
+            )
+        timed = self._pending_mode is GameMode.TIMED
+        if self._setup_panel.enabled:
+            self._setup_time_panel.enabled = timed
+            self._setup_endless_note.enabled = not timed
+            if timed:
+                for seconds, button in self._preset_buttons.items():
+                    button.color = (
+                        BUTTON_ACTIVE_COLOR
+                        if seconds == self._pending_duration_seconds
+                        else BUTTON_COLOR
+                    )
+
+    def _start_from_setup(self) -> None:
+        duration_seconds: int | None = None
+        if self._pending_mode is GameMode.TIMED:
+            duration_seconds = self._duration_from_input()
+            if duration_seconds is None:
+                self._pending_duration_seconds = None
+                self._setup_error_text.enabled = True
+                self._refresh_setup_controls()
+                return
+            self._pending_duration_seconds = duration_seconds
         self._start_game(
-            difficulty=self.session.snapshot().difficulty,
-            mode=mode,
+            difficulty=self._pending_difficulty,
+            mode=self._pending_mode,
             duration_seconds=duration_seconds,
         )
 
@@ -280,51 +898,56 @@ class GameController(Entity):
             mode=mode,
             duration_seconds=duration_seconds,
         )
-        self._selected_mode = mode
-        self._selected_duration_seconds = duration_seconds
+        self._pending_difficulty = difficulty
+        self._pending_mode = mode
+        if duration_seconds is not None:
+            self._pending_duration_seconds = duration_seconds
+            self._custom_time_input.text = str(duration_seconds)
         self._elapsed_ms = 0.0
         self._space_held = False
-        self._game_over_shown = False
-        self._game_over_text.enabled = False
-        self._paused_text.enabled = False
+        self._setup_error_text.enabled = False
         self._custom_time_input.active = False
-        self._time_error_text.enabled = False
-        self._custom_input_was_running = False
-        self._sync_visuals()
+        self._set_view(_View.PLAYING)
+        self._refresh_view()
 
-    def _focus_custom_time_input(self) -> None:
+    def _restart_current_game(self) -> None:
         snapshot = self.session.snapshot()
-        if not snapshot.paused and not snapshot.game_over:
-            self._custom_input_was_running = True
-            self.session.pause()
-        elif snapshot.game_over:
-            self._custom_input_was_running = False
-        self._custom_time_input.active = True
-        self._time_error_text.enabled = False
-        self._sync_visuals()
-
-    def _cancel_custom_time_input(self) -> None:
-        self._close_custom_time_input(show_error=False)
-
-    def _close_custom_time_input(self, *, show_error: bool) -> None:
-        self._custom_time_input.active = False
-        self._time_error_text.enabled = show_error
-        if self._custom_input_was_running:
-            self.session.resume()
-        self._custom_input_was_running = False
-        self._sync_visuals()
-
-    def _submit_custom_time_input(self) -> None:
-        try:
-            seconds = parse_time_limit_seconds(self._custom_time_input.text)
-        except ValueError as error:
-            self._time_error_text.text = str(error)
-            self._close_custom_time_input(show_error=True)
-            return
         self._start_game(
-            difficulty=self.session.snapshot().difficulty,
-            mode=GameMode.TIMED,
-            duration_seconds=seconds,
+            difficulty=snapshot.difficulty,
+            mode=snapshot.mode,
+            duration_seconds=snapshot.duration_seconds,
+        )
+
+    def _resume_game(self) -> None:
+        if self.session.resume():
+            self._set_view(_View.PLAYING)
+
+    def _open_pause_settings(self) -> None:
+        self._set_view(_View.PAUSE_SETTINGS)
+
+    def _back_to_pause_menu(self) -> None:
+        self._set_view(_View.PAUSED)
+
+    def _return_to_main_menu(self) -> None:
+        snapshot = self.session.snapshot()
+        if not snapshot.game_over and not snapshot.paused:
+            self.session.pause()
+        self._custom_time_input.active = False
+        self._set_view(_View.MAIN_MENU)
+        self._refresh_view()
+
+    def _populate_result(self, snapshot: GameSnapshot) -> None:
+        end_reason = END_REASON_LABELS.get(
+            snapshot.end_reason, "本局结束"
+        )
+        self._result_reason_text.text = f"结束原因：{end_reason}"
+        self._result_stats_text.text = (
+            f"分数          {snapshot.score}\n"
+            f"消层数        {snapshot.total_cleared_layers}\n"
+            f"存活时间      {_format_elapsed(snapshot.elapsed_time_ms)}\n"
+            f"等级          {snapshot.level}\n"
+            f"模式与难度    {MODE_LABELS[snapshot.mode]} / "
+            f"{DIFFICULTY_LABELS[snapshot.difficulty]}"
         )
 
     def _add_box(
@@ -465,166 +1088,6 @@ class GameController(Entity):
                     name="grid_wall",
                 )
 
-    def _build_hud(self) -> None:
-        Text(
-            text=(
-                "A/D: left/right   W/S: forward/back   Q/E: yaw   "
-                "R/F: pitch   T/G: roll\n"
-                "LEFT SHIFT: soft drop   SPACE: hard drop   C: hold   "
-                "P/ESC: pause\n"
-                "1/2/3: difficulty   0: endless   4-7: timed   8: custom"
-            ),
-            parent=camera.ui,
-            origin=(-0.5, 0.5),
-            position=(-0.86, -0.43),
-            scale=0.78,
-            color=color.rgba32(190, 220, 255, 220),
-        )
-        self._stats_text = Text(
-            text="",
-            parent=camera.ui,
-            origin=(-0.5, 0.5),
-            position=(-0.86, 0.45),
-            scale=1.35,
-            color=color.rgba32(220, 238, 255, 240),
-        )
-        self._build_time_controls()
-        self._build_difficulty_buttons()
-        self._preview_root = Entity(
-            parent=self,
-            position=PREVIEW_POSITION,
-            rotation=(0, 35, 0),
-        )
-        self._preview_label = Text(
-            text="PREVIEW",
-            parent=camera.ui,
-            origin=(0, 0),
-            position=(0.58, 0.40),
-            scale=1.6,
-            color=color.rgba32(190, 220, 255, 230),
-        )
-        self._game_over_text = Text(
-            text="TOP OUT",
-            parent=camera.ui,
-            origin=(0, 0),
-            position=(0, 0.38),
-            scale=2.5,
-            color=color.rgba32(255, 100, 115, 255),
-            enabled=False,
-        )
-        self._paused_text = Text(
-            text="PAUSED",
-            parent=camera.ui,
-            origin=(0, 0),
-            position=(0, 0.05),
-            scale=3,
-            color=color.rgba32(255, 214, 110, 255),
-            enabled=False,
-        )
-
-    def _build_time_controls(self) -> None:
-        for duration, _, label, x_position, width in TIME_BUTTON_OPTIONS:
-            self._time_buttons[duration] = Button(
-                text=label,
-                parent=camera.ui,
-                scale=(width, 0.038),
-                position=(x_position, -0.325),
-                color=color.rgba32(25, 46, 72, 220),
-                highlight_color=color.rgba32(55, 100, 150, 240),
-                text_color=color.rgba32(210, 232, 255, 240),
-                text_size=0.65,
-                on_click=lambda selected=duration: self.select_time_limit(
-                    selected
-                ),
-            )
-
-        Text(
-            text="CUSTOM SEC",
-            parent=camera.ui,
-            origin=(-0.5, 0),
-            position=(0.455, -0.268),
-            scale=0.75,
-            color=color.rgba32(190, 220, 255, 230),
-        )
-        self._custom_time_input = InputField(
-            default_value="",
-            character_limit=8,
-            parent=camera.ui,
-            scale=(0.115, 0.042),
-            position=(0.68, -0.268),
-            color=color.rgba32(25, 46, 72, 230),
-            text_color=color.rgba32(220, 238, 255, 240),
-            on_click=lambda: self._focus_custom_time_input(),
-        )
-        self._custom_time_input.submit_on = ["enter"]
-        self._custom_time_input.on_submit = self._submit_custom_time_input
-        self._custom_start_button = Button(
-            text="START",
-            parent=camera.ui,
-            scale=(0.085, 0.042),
-            position=(0.81, -0.268),
-            color=color.rgba32(25, 46, 72, 220),
-            highlight_color=color.rgba32(55, 100, 150, 240),
-            text_color=color.rgba32(210, 232, 255, 240),
-            text_size=0.65,
-            on_click=self._submit_custom_time_input,
-        )
-        self._time_error_text = Text(
-            text=TIME_LIMIT_ERROR,
-            parent=camera.ui,
-            origin=(-0.5, 0.5),
-            position=(0.40, -0.228),
-            scale=0.7,
-            color=color.rgba32(255, 125, 135, 255),
-            enabled=False,
-        )
-
-    def _sync_time_buttons(
-        self, mode: GameMode, duration_seconds: int | None
-    ) -> None:
-        selection = (mode, duration_seconds)
-        if self._shown_time_choice == selection:
-            return
-        for button_duration, button in self._time_buttons.items():
-            selected = (
-                button_duration is None
-                if mode is GameMode.ENDLESS
-                else button_duration == duration_seconds
-            )
-            button.color = (
-                color.rgba32(70, 140, 210, 235)
-                if selected
-                else color.rgba32(25, 46, 72, 220)
-            )
-        self._shown_time_choice = selection
-
-    def _build_difficulty_buttons(self) -> None:
-        for difficulty, (_, label, x_position) in DIFFICULTY_OPTIONS.items():
-            self._difficulty_buttons[difficulty] = Button(
-                text=label,
-                parent=camera.ui,
-                scale=(0.11, 0.045),
-                position=(x_position, -0.39),
-                color=color.rgba32(25, 46, 72, 220),
-                highlight_color=color.rgba32(55, 100, 150, 240),
-                text_color=color.rgba32(210, 232, 255, 240),
-                text_size=0.75,
-                on_click=lambda selected=difficulty: self.select_difficulty(
-                    selected
-                ),
-            )
-
-    def _sync_difficulty_buttons(self, difficulty: Difficulty) -> None:
-        if self._shown_difficulty == difficulty:
-            return
-        for button_difficulty, button in self._difficulty_buttons.items():
-            button.color = (
-                color.rgba32(70, 140, 210, 235)
-                if button_difficulty == difficulty
-                else color.rgba32(25, 46, 72, 220)
-            )
-        self._shown_difficulty = difficulty
-
     def _sync_preview(
         self,
         root: Entity,
@@ -664,40 +1127,31 @@ class GameController(Entity):
             )
         return desired_kind
 
-    def _sync_visuals(self) -> None:
+    def _show_result(self, snapshot: GameSnapshot) -> None:
+        self._populate_result(snapshot)
+        self._set_view(_View.RESULT)
+
+    def _refresh_view(self) -> None:
         snapshot = self.session.snapshot()
+        if self._view is _View.PLAYING and snapshot.game_over:
+            self._show_result(snapshot)
         if snapshot.mode is GameMode.TIMED:
             clock_line = (
-                f"TIME LEFT  "
+                f"剩余时间    "
                 f"{_format_countdown(snapshot.remaining_time_ms or 0)}"
             )
         else:
-            clock_line = f"ELAPSED  {_format_elapsed(snapshot.elapsed_time_ms)}"
+            clock_line = f"已用时间    {_format_elapsed(snapshot.elapsed_time_ms)}"
         self._stats_text.text = (
-            f"SCORE  {snapshot.score}\n"
-            f"LEVEL  {snapshot.level}\n"
-            f"LAYERS {snapshot.total_cleared_layers}\n"
-            f"COMBO  x{snapshot.combo}   +{snapshot.combo_bonus}\n"
+            f"分数          {snapshot.score}\n"
+            f"等级          {snapshot.level}\n"
+            f"累计消层      {snapshot.total_cleared_layers}\n"
+            f"连击          x{snapshot.combo}   本次加分 +{snapshot.combo_bonus}\n"
             f"{clock_line}\n"
-            f"DIFFICULTY  {DIFFICULTY_LABELS[snapshot.difficulty]}"
+            f"模式          {MODE_LABELS[snapshot.mode]}\n"
+            f"难度          {DIFFICULTY_LABELS[snapshot.difficulty]}"
+            f"\n暂存          {self._held_state_text(snapshot)}"
         )
-        self._sync_difficulty_buttons(snapshot.difficulty)
-        self._sync_time_buttons(
-            snapshot.mode, snapshot.duration_seconds
-        )
-        self._paused_text.enabled = snapshot.paused
-        if snapshot.game_over and not self._game_over_shown:
-            title = (
-                "TIME UP"
-                if snapshot.end_reason is EndReason.TIME_UP
-                else "TOP OUT"
-            )
-            self._game_over_text.text = f"{title}\nSCORE {snapshot.score}"
-            self._game_over_text.enabled = True
-            self._game_over_shown = True
-        elif not snapshot.game_over and self._game_over_shown:
-            self._game_over_text.enabled = False
-            self._game_over_shown = False
 
         locked = {cube.cell: cube.kind for cube in snapshot.locked_cubes}
         _sync_cubes(
@@ -728,7 +1182,20 @@ class GameController(Entity):
             self._preview_kind,
             snapshot.next_kind,
         )
-        self._preview_label.enabled = snapshot.next_kind is not None
+        self._preview_label.enabled = (
+            snapshot.next_kind is not None
+            and self._view
+            in (_View.PLAYING, _View.PAUSED, _View.PAUSE_SETTINGS)
+        )
+
+    @staticmethod
+    def _held_state_text(snapshot: GameSnapshot) -> str:
+        if snapshot.held_kind is None:
+            return "无"
+        label = TETRACUBE_LABELS[snapshot.held_kind]
+        if snapshot.hold_used:
+            return f"{label}（本落块已使用）"
+        return label
 
 
 def _configure_view() -> None:
@@ -746,7 +1213,7 @@ def _configure_view() -> None:
 
 def main() -> None:
     app = Ursina(
-        title="Tetris3D",
+        title="Tetris3D - 三维俄罗斯方块",
         borderless=False,
         fullscreen=False,
         size=WINDOW_SIZE,
@@ -755,5 +1222,5 @@ def main() -> None:
         editor_ui_enabled=False,
     )
     _configure_view()
-    GameController(GameSession())
+    GameController()
     app.run()
