@@ -110,6 +110,18 @@ class UnsupportedSaveVersionError(SaveValidationError):
         )
 
 
+class KeyBindingConflictError(SaveValidationError):
+    """Two actions were assigned the same key."""
+
+    def __init__(self, action: str, other_action: str, key: str) -> None:
+        self.action = action
+        self.other_action = other_action
+        self.key = key
+        super().__init__(
+            f"键位冲突：{action} 与 {other_action} 不能同时绑定到 {key}。"
+        )
+
+
 @dataclass(frozen=True)
 class ScoreEntry:
     """One finished game as shown in a leaderboard."""
@@ -308,8 +320,19 @@ def _parse_key_bindings(value: object) -> dict[str, str]:
         key = raw[action]
         if not isinstance(key, str) or not key.strip():
             raise SaveValidationError(f"键位 {action} 必须是非空字符串。")
-        parsed[action] = key
+        parsed[action] = key.strip().lower()
+    _require_unique_key_bindings(parsed)
     return parsed
+
+
+def _require_unique_key_bindings(bindings: Mapping[str, str]) -> None:
+    owners: dict[str, str] = {}
+    for action in DEFAULT_KEY_BINDINGS:
+        key = bindings[action]
+        owner = owners.get(key)
+        if owner is not None:
+            raise KeyBindingConflictError(owner, action, key)
+        owners[key] = action
 
 
 def _parse_score_entry(value: object, what: str) -> ScoreEntry:

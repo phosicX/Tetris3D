@@ -34,6 +34,8 @@ from ursina.shaders import unlit_shader
 from tetris3d.audio import SOUND_DIRECTORY_NAME, write_sound_files
 from tetris3d.camera import (
     DEFAULT_SENSITIVITY,
+    MAX_SENSITIVITY,
+    MIN_SENSITIVITY,
     CameraRig,
 )
 from tetris3d.rules.difficulty import Difficulty, FallSpeedCurve
@@ -57,7 +59,9 @@ from tetris3d.rules.modes import (
 )
 from tetris3d.rules.save import (
     ALL_COMBINATIONS,
+    DEFAULT_KEY_BINDINGS,
     GameRecord,
+    KeyBindingConflictError,
     SaveError,
     SaveStore,
     ScoreEntry,
@@ -123,6 +127,73 @@ TETRACUBE_LABELS = {
     TetracubeKind.V: "V 型",
     TetracubeKind.REVERSED_V: "反 V 型",
 }
+ACTION_LABELS = {
+    "move_left": "左移",
+    "move_right": "右移",
+    "move_forward": "前移",
+    "move_backward": "后移",
+    "rotate_z_negative": "绕竖轴 -90°",
+    "rotate_z_positive": "绕竖轴 +90°",
+    "rotate_x_negative": "绕左右轴 -90°",
+    "rotate_x_positive": "绕左右轴 +90°",
+    "rotate_y_negative": "绕前后轴 -90°",
+    "rotate_y_positive": "绕前后轴 +90°",
+    "soft_drop": "软降",
+    "hard_drop": "硬降",
+    "hold": "暂存",
+    "pause": "暂停",
+    "orbit_left": "视角左转",
+    "orbit_right": "视角右转",
+    "pitch_up": "视角上仰",
+    "pitch_down": "视角下俯",
+    "zoom_in": "视角放大",
+    "zoom_out": "视角缩小",
+}
+KEY_DISPLAY_LABELS = {
+    "left shift": "左 Shift",
+    "right shift": "右 Shift",
+    "left control": "左 Ctrl",
+    "right control": "右 Ctrl",
+    "left alt": "左 Alt",
+    "right alt": "右 Alt",
+    "space": "空格",
+    "left arrow": "←",
+    "right arrow": "→",
+    "up arrow": "↑",
+    "down arrow": "↓",
+    "page up": "PageUp",
+    "page down": "PageDown",
+    "escape": "Esc",
+    "enter": "Enter",
+    "tab": "Tab",
+    "backspace": "退格",
+}
+MOVE_ACTIONS = {
+    "move_left": (-1, 0),
+    "move_right": (1, 0),
+    "move_forward": (0, 1),
+    "move_backward": (0, -1),
+}
+ROTATION_ACTIONS = {
+    "rotate_z_negative": (RotationAxis.Z, -1),
+    "rotate_z_positive": (RotationAxis.Z, 1),
+    "rotate_x_negative": (RotationAxis.X, -1),
+    "rotate_x_positive": (RotationAxis.X, 1),
+    "rotate_y_negative": (RotationAxis.Y, -1),
+    "rotate_y_positive": (RotationAxis.Y, 1),
+}
+CAMERA_ACTIONS = frozenset(
+    {
+        "orbit_left",
+        "orbit_right",
+        "pitch_up",
+        "pitch_down",
+        "zoom_in",
+        "zoom_out",
+    }
+)
+SENSITIVITY_STEP = 0.1
+VOLUME_STEP = 0.05
 PRESET_OPTIONS = tuple(
     zip(
         TIME_LIMIT_PRESETS_SECONDS,
@@ -195,11 +266,17 @@ class _ParticleEffect:
 class _View(StrEnum):
     MAIN_MENU = "main_menu"
     SETUP = "setup"
+    SETTINGS = "settings"
     PLAYING = "playing"
     PAUSED = "paused"
     PAUSE_SETTINGS = "pause_settings"
     RESULT = "result"
     LEADERBOARD = "leaderboard"
+
+
+class _SettingsPage(StrEnum):
+    GENERAL = "general"
+    CONTROLS = "controls"
 
 
 _IN_GAME_VIEWS = (
@@ -213,6 +290,18 @@ WHEEL_ZOOM_DIRECTIONS = {
     "wheel_up": 1.0,
     "wheel_down": -1.0,
 }
+
+
+def _display_key(key: str) -> str:
+    label = KEY_DISPLAY_LABELS.get(key)
+    if label is not None:
+        return label
+    return key.upper() if len(key) == 1 else key
+
+
+def _is_key_release(key: str) -> bool:
+    # "page up" is itself a key name; only an appended " up" marks release.
+    return key.endswith(" up") and key != "page up"
 
 
 def _configure_fonts() -> None:
@@ -420,7 +509,6 @@ class GameController(Entity):
         session: GameSession | None = None,
         *,
         difficulty_curves: Mapping[Difficulty, FallSpeedCurve] | None = None,
-        mouse_sensitivity: float = DEFAULT_SENSITIVITY,
         save_store: SaveStore | None = None,
     ) -> None:
         _configure_fonts()
@@ -428,9 +516,14 @@ class GameController(Entity):
         self.session = session or GameSession()
         self.session.drain_events()  # Ignore history of an injected session.
         self._save_store = save_store or SaveStore()
+        self._key_bindings = self._save_store.key_bindings
+        self._actions_by_key = {
+            key: action for action, key in self._key_bindings.items()
+        }
+        self._fullscreen_applied = False
         self._result_recorded = False
         self._difficulty_curves = difficulty_curves
-        self._camera_rig = _make_camera_rig(mouse_sensitivity)
+        self._camera_rig = _make_camera_rig(self._stored_sensitivity())
         snapshot = self.session.snapshot()
         self._pending_difficulty = snapshot.difficulty
         self._pending_mode = snapshot.mode
@@ -450,32 +543,40 @@ class GameController(Entity):
         self._difficulty_buttons: dict[Difficulty, Button] = {}
         self._mode_buttons: dict[GameMode, Button] = {}
         self._preset_buttons: dict[int, Button] = {}
+        self._setting_toggle_buttons: dict[str, Button] = {}
+        self._setting_value_texts: dict[str, Text] = {}
+        self._binding_buttons: dict[str, Button] = {}
+        self._settings_tab_buttons: dict[_SettingsPage, Button] = {}
+        self._settings_page = _SettingsPage.GENERAL
+        self._settings_return_view = _View.MAIN_MENU
+        self._rebinding_action: str | None = None
         self._preview_kind: TetracubeKind | None = None
         self._preview_cubes: list[Entity] = []
         self._elapsed_ms = 0.0
-        self._space_held = False
+        self._hard_drop_held = False
         self._build_board()
         self._build_hud()
         self._build_main_menu()
         self._build_setup_panel()
         self._build_pause_panel()
-        self._build_pause_settings_panel()
+        self._build_settings_panel()
         self._build_result_panel()
         self._build_leaderboard_panel()
         self._prepare_sounds()
         self._set_view(_View.MAIN_MENU)
         self._refresh_setup_controls()
-        self._refresh_view()
-        self._apply_camera()
+        self._apply_runtime_settings()
 
     def update(self) -> None:
-        if not held_keys["space"]:
-            self._space_held = False
+        if not held_keys[self._key_bindings["hard_drop"]]:
+            self._hard_drop_held = False
         self._update_camera()
         self._update_effects(time.dt)
         if self._view is not _View.PLAYING:
             return
-        self.session.set_soft_drop(held_keys["left shift"] > 0)
+        self.session.set_soft_drop(
+            held_keys[self._key_bindings["soft_drop"]] > 0
+        )
         self._elapsed_ms += time.dt * 1000.0
         whole_ms = int(self._elapsed_ms)
         if whole_ms > 0:
@@ -485,6 +586,15 @@ class GameController(Entity):
 
     def _camera_controls_enabled(self) -> bool:
         return self._view in _IN_GAME_VIEWS
+
+    def _stored_sensitivity(self) -> float:
+        value = self._save_store.settings.get(
+            "mouse_sensitivity", DEFAULT_SENSITIVITY
+        )
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return DEFAULT_SENSITIVITY
 
     @staticmethod
     def _held_direction(positive: str, negative: str) -> float:
@@ -503,12 +613,21 @@ class GameController(Entity):
                 )
             self._camera_rig.orbit_from_keyboard(
                 time.dt,
-                self._held_direction("right arrow", "left arrow"),
-                self._held_direction("up arrow", "down arrow"),
+                self._held_direction(
+                    self._key_bindings["orbit_right"],
+                    self._key_bindings["orbit_left"],
+                ),
+                self._held_direction(
+                    self._key_bindings["pitch_up"],
+                    self._key_bindings["pitch_down"],
+                ),
             )
             self._camera_rig.zoom_from_keyboard(
                 time.dt,
-                self._held_direction("page up", "page down"),
+                self._held_direction(
+                    self._key_bindings["zoom_in"],
+                    self._key_bindings["zoom_out"],
+                ),
             )
         self._apply_camera()
 
@@ -545,6 +664,8 @@ class GameController(Entity):
                 self._open_setup_screen()
             elif key == "l":
                 self._open_leaderboard()
+            elif key == "s":
+                self._open_main_settings()
             elif key == "i":
                 self._import_save_from_dialog()
             elif key == "o":
@@ -558,14 +679,12 @@ class GameController(Entity):
             if not self._handle_gameplay_key(key):
                 return False
         elif self._view is _View.PAUSED:
-            if key in ("p", "escape"):
+            if key in (self._key_bindings["pause"], "escape"):
                 self._resume_game()
             else:
                 return False
-        elif self._view is _View.PAUSE_SETTINGS:
-            if key == "escape":
-                self._back_to_pause_menu()
-            else:
+        elif self._view in (_View.SETTINGS, _View.PAUSE_SETTINGS):
+            if not self._handle_settings_key(key):
                 return False
         elif self._view is _View.RESULT:
             if key in ("enter", "space"):
@@ -607,41 +726,40 @@ class GameController(Entity):
         return True
 
     def _handle_gameplay_key(self, key: str) -> bool:
-        if key == "a":
-            self.session.move(-1, 0)
-        elif key == "d":
-            self.session.move(1, 0)
-        elif key == "w":
-            self.session.move(0, 1)
-        elif key == "s":
-            self.session.move(0, -1)
-        elif key == "space":
-            if not self._space_held:
-                self._space_held = True
-                self.session.hard_drop()
-        elif key == "space up":
-            self._space_held = False
-        elif key == "space hold":
+        if key == "escape":
+            return self._pause_session()
+        hard_drop_key = self._key_bindings["hard_drop"]
+        if key == f"{hard_drop_key} up":
+            self._hard_drop_held = False
             return True
-        elif key == "q":
-            self.session.rotate(RotationAxis.Z, -1)
-        elif key == "e":
-            self.session.rotate(RotationAxis.Z, 1)
-        elif key == "r":
-            self.session.rotate(RotationAxis.X, -1)
-        elif key == "f":
-            self.session.rotate(RotationAxis.X, 1)
-        elif key == "t":
-            self.session.rotate(RotationAxis.Y, -1)
-        elif key == "g":
-            self.session.rotate(RotationAxis.Y, 1)
-        elif key == "c":
+        if key == hard_drop_key:
+            if not self._hard_drop_held:
+                self._hard_drop_held = True
+                self.session.hard_drop()
+            return True
+        action = self._actions_by_key.get(key)
+        if action is None:
+            return False
+        if action in MOVE_ACTIONS:
+            self.session.move(*MOVE_ACTIONS[action])
+        elif action in ROTATION_ACTIONS:
+            axis, direction = ROTATION_ACTIONS[action]
+            self.session.rotate(axis, direction)
+        elif action == "hold":
             self.session.hold()
-        elif key in ("p", "escape"):
-            if self.session.pause():
-                self._set_view(_View.PAUSED)
+        elif action == "pause":
+            return self._pause_session()
+        elif action == "soft_drop":
+            pass
+        elif action in CAMERA_ACTIONS:
+            return False
         else:
             return False
+        return True
+
+    def _pause_session(self) -> bool:
+        if self.session.pause():
+            self._set_view(_View.PAUSED)
         return True
 
     def _make_button(
@@ -683,7 +801,7 @@ class GameController(Entity):
             text="三维俄罗斯方块",
             parent=self._main_menu_panel,
             origin=(0, 0),
-            position=(0, 0.30),
+            position=(0, 0.34),
             scale=3.2,
             color=ACCENT_COLOR,
         )
@@ -691,14 +809,14 @@ class GameController(Entity):
             text="真三维 · 方块堆叠",
             parent=self._main_menu_panel,
             origin=(0, 0),
-            position=(0, 0.21),
+            position=(0, 0.26),
             scale=1.5,
             color=MUTED_TEXT_COLOR,
         )
         self._make_button(
             self._main_menu_panel,
             "开始游戏",
-            (0, 0.10),
+            (0, 0.15),
             (0.28, 0.08),
             self._open_setup_screen,
             text_size=1.25,
@@ -706,24 +824,32 @@ class GameController(Entity):
         self._make_button(
             self._main_menu_panel,
             "排行榜与统计",
-            (-0.31, 0.0),
-            (0.28, 0.065),
+            (-0.165, 0.055),
+            (0.29, 0.065),
             self._open_leaderboard,
             text_size=0.95,
         )
         self._make_button(
             self._main_menu_panel,
+            "设置",
+            (0.165, 0.055),
+            (0.29, 0.065),
+            self._open_main_settings,
+            text_size=0.95,
+        )
+        self._make_button(
+            self._main_menu_panel,
             "导入存档",
-            (0.0, 0.0),
-            (0.26, 0.065),
+            (-0.165, -0.04),
+            (0.29, 0.065),
             self._import_save_from_dialog,
             text_size=0.95,
         )
         self._make_button(
             self._main_menu_panel,
             "导出存档",
-            (0.28, 0.0),
-            (0.26, 0.065),
+            (0.165, -0.04),
+            (0.29, 0.065),
             self._export_save_to_dialog,
             text_size=0.95,
         )
@@ -731,30 +857,27 @@ class GameController(Entity):
             text="",
             parent=self._main_menu_panel,
             origin=(0, 0),
-            position=(0, -0.085),
+            position=(0, -0.115),
             scale=0.85,
             color=ACCENT_COLOR,
         )
         Text(
             text=(
                 "回车或点击“开始游戏”开始 · L 排行榜 · "
-                "I 导入存档 · O 导出存档"
+                "S 设置 · I 导入存档 · O 导出存档"
             ),
             parent=self._main_menu_panel,
             origin=(0, 0),
-            position=(0, -0.16),
+            position=(0, -0.18),
             scale=0.82,
             color=MUTED_TEXT_COLOR,
         )
-        Text(
-            text=(
-                "移动：A/D 左右，W/S 前后    旋转：Q/E、R/F、T/G\n"
-                "左 Shift 软降    空格 硬降    C 暂存    P/Esc 暂停"
-            ),
+        self._main_menu_controls_text = Text(
+            text=self._controls_help_text(),
             parent=self._main_menu_panel,
             origin=(0, 0),
-            position=(0, -0.31),
-            scale=0.9,
+            position=(0, -0.33),
+            scale=0.82,
             color=MUTED_TEXT_COLOR,
         )
 
@@ -944,7 +1067,7 @@ class GameController(Entity):
                 callback,
                 text_size=1.0,
             )
-        Text(
+        self._pause_hint_text = Text(
             text="按 P 或 Esc 继续游戏",
             parent=panel,
             origin=(0, 0),
@@ -953,41 +1076,365 @@ class GameController(Entity):
             color=MUTED_TEXT_COLOR,
         )
 
-    def _build_pause_settings_panel(self) -> None:
-        panel = self._make_panel(232)
-        self._pause_settings_panel = panel
+    def _build_settings_panel(self) -> None:
+        panel = self._make_panel(242)
+        self._settings_panel = panel
         Text(
             text="设置",
             parent=panel,
             origin=(0, 0),
-            position=(0, 0.25),
-            scale=2.3,
+            position=(0, 0.445),
+            scale=2.0,
             color=ACCENT_COLOR,
         )
-        Text(
-            text="设置界面将在后续版本中提供。",
-            parent=panel,
-            origin=(0, 0),
-            position=(0, 0.06),
-            scale=1.15,
-            color=TEXT_COLOR,
+        for page, label, x_position in (
+            (_SettingsPage.GENERAL, "常规设置", -0.13),
+            (_SettingsPage.CONTROLS, "键位设置", 0.13),
+        ):
+            self._settings_tab_buttons[page] = self._make_button(
+                panel,
+                label,
+                (x_position, 0.365),
+                (0.22, 0.055),
+                lambda selected=page: self._select_settings_page(selected),
+                text_size=0.9,
+            )
+        self._settings_general_page = Entity(parent=panel)
+        self._settings_controls_page = Entity(parent=panel)
+
+        def add_label(parent: Entity, text: str, y: float) -> None:
+            Text(
+                text=text,
+                parent=parent,
+                origin=(-0.5, 0.5),
+                position=(-0.84, y + 0.013),
+                scale=0.9,
+                color=TEXT_COLOR,
+            )
+
+        def add_toggle(key: str, label: str, y: float) -> None:
+            add_label(self._settings_general_page, label, y)
+            self._setting_toggle_buttons[key] = self._make_button(
+                self._settings_general_page,
+                "",
+                (0.05, y),
+                (0.18, 0.05),
+                lambda setting=key: self._toggle_setting(setting),
+                text_size=0.9,
+            )
+
+        add_toggle("ghost_piece", "幽灵方块", 0.28)
+        add_toggle("next_preview", "下一个方块预览", 0.19)
+        add_toggle("show_timer", "显示计时器", 0.10)
+
+        add_label(self._settings_general_page, "鼠标灵敏度（0.2–3.0）", 0.01)
+        self._make_button(
+            self._settings_general_page,
+            "-",
+            (-0.12, 0.01),
+            (0.06, 0.05),
+            lambda: self._adjust_sensitivity(-SENSITIVITY_STEP),
         )
-        Text(
-            text="当前对局保持暂停。",
-            parent=panel,
+        self._setting_value_texts["mouse_sensitivity"] = Text(
+            text="",
+            parent=self._settings_general_page,
             origin=(0, 0),
-            position=(0, -0.03),
-            scale=0.95,
-            color=MUTED_TEXT_COLOR,
+            position=(0.05, 0.01),
+            scale=1.0,
+            color=ACCENT_COLOR,
         )
         self._make_button(
+            self._settings_general_page,
+            "+",
+            (0.22, 0.01),
+            (0.06, 0.05),
+            lambda: self._adjust_sensitivity(SENSITIVITY_STEP),
+        )
+
+        add_toggle("sound_enabled", "音效", -0.08)
+
+        add_label(self._settings_general_page, "主音量（0–100%）", -0.17)
+        self._make_button(
+            self._settings_general_page,
+            "-",
+            (-0.12, -0.17),
+            (0.06, 0.05),
+            lambda: self._adjust_volume(-VOLUME_STEP),
+        )
+        self._setting_value_texts["master_volume"] = Text(
+            text="",
+            parent=self._settings_general_page,
+            origin=(0, 0),
+            position=(0.05, -0.17),
+            scale=1.0,
+            color=ACCENT_COLOR,
+        )
+        self._make_button(
+            self._settings_general_page,
+            "+",
+            (0.22, -0.17),
+            (0.06, 0.05),
+            lambda: self._adjust_volume(VOLUME_STEP),
+        )
+
+        add_toggle("fullscreen", "全屏显示", -0.26)
+
+        for index, action in enumerate(DEFAULT_KEY_BINDINGS):
+            column = index // 10
+            row = index % 10
+            y_position = 0.28 - row * 0.062
+            label_left = -0.84 if column == 0 else -0.02
+            button_x = -0.17 if column == 0 else 0.66
+            Text(
+                text=ACTION_LABELS.get(action, action),
+                parent=self._settings_controls_page,
+                origin=(-0.5, 0.5),
+                position=(label_left, y_position + 0.013),
+                scale=0.66,
+                color=TEXT_COLOR,
+            )
+            self._binding_buttons[action] = self._make_button(
+                self._settings_controls_page,
+                "",
+                (button_x, y_position),
+                (0.19, 0.045),
+                lambda selected=action: self._begin_rebinding(selected),
+                text_size=0.64,
+            )
+
+        self._settings_status_text = Text(
+            text="",
+            parent=panel,
+            origin=(0, 0),
+            position=(0, -0.335),
+            scale=0.85,
+            color=MUTED_TEXT_COLOR,
+        )
+        self._settings_back_button = self._make_button(
             panel,
-            "返回暂停菜单",
-            (0, -0.20),
-            (0.25, 0.065),
-            self._back_to_pause_menu,
+            "返回",
+            (0, -0.445),
+            (0.26, 0.06),
+            self._back_from_settings,
             text_size=1.0,
         )
+
+    def _controls_help_text(self) -> str:
+        bindings = self._key_bindings
+
+        def key(action: str) -> str:
+            return _display_key(bindings.get(action, DEFAULT_KEY_BINDINGS[action]))
+
+        return (
+            f"移动：{key('move_left')}/{key('move_right')} 左右，"
+            f"{key('move_forward')}/{key('move_backward')} 前后    "
+            f"旋转：{key('rotate_z_negative')}/{key('rotate_z_positive')}、"
+            f"{key('rotate_x_negative')}/{key('rotate_x_positive')}、"
+            f"{key('rotate_y_negative')}/{key('rotate_y_positive')}\n"
+            f"{key('soft_drop')} 软降    {key('hard_drop')} 硬降    "
+            f"{key('hold')} 暂存    {key('pause')}/Esc 暂停\n"
+            f"视角：{key('orbit_left')}/{key('orbit_right')} 环绕，"
+            f"{key('pitch_up')}/{key('pitch_down')} 俯仰    "
+            f"{key('zoom_in')}/{key('zoom_out')} 缩放"
+        )
+
+    def _select_settings_page(self, page: _SettingsPage) -> None:
+        self._rebinding_action = None
+        self._settings_page = page
+        self._set_settings_message(
+            "点击键位按钮，然后按下新按键；Esc 取消。"
+            if page is _SettingsPage.CONTROLS
+            else "更改会立即生效并保存。",
+            MUTED_TEXT_COLOR,
+        )
+        self._refresh_settings_controls()
+
+    def _set_settings_message(self, text: str, text_color: object) -> None:
+        self._settings_status_text.text = text
+        self._settings_status_text.color = text_color
+
+    def _toggle_setting(self, key: str) -> None:
+        current = bool(self._save_store.settings.get(key, False))
+        self._update_setting(key, not current)
+
+    def _adjust_sensitivity(self, delta: float) -> None:
+        current = self._stored_sensitivity()
+        adjusted = round(current + delta, 2)
+        adjusted = max(MIN_SENSITIVITY, min(MAX_SENSITIVITY, adjusted))
+        if adjusted == current:
+            self._set_settings_message(
+                "已达到灵敏度范围边界。", MUTED_TEXT_COLOR
+            )
+            return
+        self._update_setting("mouse_sensitivity", adjusted)
+
+    def _adjust_volume(self, delta: float) -> None:
+        current = float(
+            self._save_store.settings.get("master_volume", 0.8)
+        )
+        adjusted = round(current + delta, 2)
+        adjusted = max(0.0, min(1.0, adjusted))
+        if adjusted == current:
+            self._set_settings_message(
+                "已达到主音量范围边界。", MUTED_TEXT_COLOR
+            )
+            return
+        self._update_setting("master_volume", adjusted)
+
+    def _update_setting(self, key: str, value: object) -> None:
+        try:
+            self._save_store.update_settings({key: value})
+        except (SaveError, OSError) as exc:
+            self._set_settings_message(f"保存设置失败：{exc}", WARNING_COLOR)
+            self._refresh_settings_controls()
+            return
+        self._apply_runtime_settings()
+        self._set_settings_message("设置已保存。", ACCENT_COLOR)
+
+    def _apply_runtime_settings(self) -> None:
+        settings = self._save_store.settings
+        self._key_bindings = self._save_store.key_bindings
+        self._actions_by_key = {
+            key: action for action, key in self._key_bindings.items()
+        }
+        self._camera_rig.sensitivity = self._stored_sensitivity()
+
+        desired_fullscreen = bool(settings.get("fullscreen", False))
+        if desired_fullscreen != self._fullscreen_applied:
+            try:
+                window.fullscreen = desired_fullscreen
+            except Exception as exc:
+                print(f"Tetris3D: 无法切换全屏：{exc}")
+            else:
+                self._fullscreen_applied = desired_fullscreen
+
+        controls_help = self._controls_help_text()
+        self._hud_controls_text.text = controls_help
+        self._main_menu_controls_text.text = controls_help
+        self._pause_hint_text.text = (
+            f"按 {_display_key(self._key_bindings['pause'])} 或 Esc 继续游戏"
+        )
+        self._apply_camera()
+        self._refresh_view()
+        self._refresh_settings_controls()
+
+    def _refresh_settings_controls(self) -> None:
+        settings = self._save_store.settings
+        for key, button in self._setting_toggle_buttons.items():
+            enabled = bool(settings.get(key, False))
+            button.text = "开" if enabled else "关"
+            button.color = BUTTON_ACTIVE_COLOR if enabled else BUTTON_COLOR
+
+        sensitivity = self._stored_sensitivity()
+        self._setting_value_texts["mouse_sensitivity"].text = f"{sensitivity:g}"
+        volume = float(settings.get("master_volume", 0.8))
+        self._setting_value_texts["master_volume"].text = (
+            f"{round(volume * 100)}%"
+        )
+
+        for page, button in self._settings_tab_buttons.items():
+            button.color = (
+                BUTTON_ACTIVE_COLOR
+                if page is self._settings_page
+                else BUTTON_COLOR
+            )
+        self._settings_general_page.enabled = (
+            self._settings_page is _SettingsPage.GENERAL
+        )
+        self._settings_controls_page.enabled = (
+            self._settings_page is _SettingsPage.CONTROLS
+        )
+
+        for action, button in self._binding_buttons.items():
+            if action == self._rebinding_action:
+                button.text = "按下按键…"
+                button.color = BUTTON_ACTIVE_COLOR
+            else:
+                button.text = _display_key(
+                    self._key_bindings.get(
+                        action, DEFAULT_KEY_BINDINGS[action]
+                    )
+                )
+                button.color = BUTTON_COLOR
+        self._settings_back_button.text = (
+            "返回主菜单"
+            if self._settings_return_view is _View.MAIN_MENU
+            else "返回暂停菜单"
+        )
+
+    def _begin_rebinding(self, action: str) -> None:
+        if action not in DEFAULT_KEY_BINDINGS:
+            return
+        if self._rebinding_action == action:
+            self._cancel_rebinding("已取消重绑定。")
+            return
+        self._rebinding_action = action
+        self._hard_drop_held = False
+        self._set_settings_message(
+            f"请按下「{ACTION_LABELS.get(action, action)}」的新按键"
+            "（Esc 取消）。",
+            ACCENT_COLOR,
+        )
+        self._refresh_settings_controls()
+
+    def _cancel_rebinding(self, message: str | None = None) -> None:
+        if self._rebinding_action is None:
+            return
+        self._rebinding_action = None
+        self._refresh_settings_controls()
+        if message is not None:
+            self._set_settings_message(message, MUTED_TEXT_COLOR)
+
+    def _handle_settings_key(self, key: str) -> bool:
+        if self._rebinding_action is not None:
+            return self._capture_rebinding_key(key)
+        if key == "escape":
+            self._back_from_settings()
+            return True
+        return False
+
+    def _capture_rebinding_key(self, key: str) -> bool:
+        action = self._rebinding_action
+        if action is None:
+            return False
+        if "mouse" in key or key in WHEEL_ZOOM_DIRECTIONS:
+            return False
+        if key.endswith(" hold") or _is_key_release(key):
+            return True
+        normalized = key.strip().lower()
+        if not normalized:
+            return True
+        if normalized == "escape":
+            self._cancel_rebinding("已取消重绑定。")
+            return True
+        try:
+            self._save_store.update_key_bindings({action: normalized})
+        except KeyBindingConflictError as exc:
+            other_action = (
+                exc.other_action if exc.action == action else exc.action
+            )
+            self._set_settings_message(
+                f"按键冲突：「{_display_key(normalized)}」已被"
+                f"「{ACTION_LABELS.get(other_action, other_action)}」使用，"
+                f"未修改「{ACTION_LABELS.get(action, action)}」。",
+                WARNING_COLOR,
+            )
+            return True
+        except (SaveError, OSError) as exc:
+            self._rebinding_action = None
+            self._set_settings_message(f"保存键位失败：{exc}", WARNING_COLOR)
+            self._refresh_settings_controls()
+            return True
+
+        self._rebinding_action = None
+        self._hard_drop_held = False
+        self._apply_runtime_settings()
+        self._set_settings_message(
+            f"已绑定「{ACTION_LABELS.get(action, action)}」为 "
+            f"{_display_key(normalized)}。",
+            ACCENT_COLOR,
+        )
+        return True
 
     def _build_result_panel(self) -> None:
         panel = self._make_panel(242)
@@ -1164,13 +1611,8 @@ class GameController(Entity):
             scale=1.5,
             color=TEXT_COLOR,
         )
-        Text(
-            text=(
-                "移动：A/D 左右，W/S 前后    旋转：Q/E、R/F、T/G\n"
-                "左 Shift 软降    空格 硬降    C 暂存    P/Esc 暂停\n"
-                "视角：右键拖动 / 方向键 环绕与俯仰    "
-                "滚轮 / PageUp/PageDown 缩放"
-            ),
+        self._hud_controls_text = Text(
+            text=self._controls_help_text(),
             parent=self._hud_root,
             origin=(-0.5, 0.5),
             position=(-0.86, -0.36),
@@ -1198,14 +1640,25 @@ class GameController(Entity):
         self._main_menu_panel.enabled = view is _View.MAIN_MENU
         self._setup_panel.enabled = view is _View.SETUP
         self._pause_panel.enabled = view is _View.PAUSED
-        self._pause_settings_panel.enabled = view is _View.PAUSE_SETTINGS
+        self._settings_panel.enabled = view in (
+            _View.SETTINGS,
+            _View.PAUSE_SETTINGS,
+        )
         self._result_panel.enabled = view is _View.RESULT
         self._leaderboard_panel.enabled = view is _View.LEADERBOARD
         show_hud = view in _IN_GAME_VIEWS
         self._hud_root.enabled = show_hud
-        self._preview_root.enabled = show_hud
+        preview_enabled = show_hud and bool(
+            self._save_store.settings.get("next_preview", True)
+        )
+        self._preview_root.enabled = preview_enabled
+        self._preview_label.enabled = (
+            preview_enabled and self._preview_kind is not None
+        )
         if view is not _View.SETUP:
             self._custom_time_input.active = False
+        if view not in (_View.SETTINGS, _View.PAUSE_SETTINGS):
+            self._rebinding_action = None
 
     def _open_setup_screen(self) -> None:
         self._setup_error_text.enabled = False
@@ -1259,6 +1712,7 @@ class GameController(Entity):
         ):
             return
         self._refresh_leaderboard()
+        self._apply_runtime_settings()
 
     def _export_save_to_dialog(self) -> None:
         target = _choose_export_file(
@@ -1383,7 +1837,7 @@ class GameController(Entity):
             self._pending_duration_seconds = duration_seconds
             self._custom_time_input.text = str(duration_seconds)
         self._elapsed_ms = 0.0
-        self._space_held = False
+        self._hard_drop_held = False
         self._result_recorded = False
         self._result_record_text.text = ""
         self._clear_effects()
@@ -1404,11 +1858,29 @@ class GameController(Entity):
         if self.session.resume():
             self._set_view(_View.PLAYING)
 
-    def _open_pause_settings(self) -> None:
-        self._set_view(_View.PAUSE_SETTINGS)
+    def _open_main_settings(self) -> None:
+        self._open_settings(_View.MAIN_MENU)
 
-    def _back_to_pause_menu(self) -> None:
-        self._set_view(_View.PAUSED)
+    def _open_pause_settings(self) -> None:
+        self._open_settings(_View.PAUSED)
+
+    def _open_settings(self, return_view: _View) -> None:
+        self._settings_return_view = return_view
+        self._settings_page = _SettingsPage.GENERAL
+        self._rebinding_action = None
+        view = (
+            _View.PAUSE_SETTINGS
+            if return_view is _View.PAUSED
+            else _View.SETTINGS
+        )
+        self._set_view(view)
+        self._refresh_settings_controls()
+        self._set_settings_message("更改会立即生效并保存。", MUTED_TEXT_COLOR)
+
+    def _back_from_settings(self) -> None:
+        self._rebinding_action = None
+        self._set_settings_message("", MUTED_TEXT_COLOR)
+        self._set_view(self._settings_return_view)
 
     def _return_to_main_menu(self) -> None:
         snapshot = self.session.snapshot()
@@ -1790,6 +2262,7 @@ class GameController(Entity):
             self._handle_game_event(event)
         if self._view is _View.PLAYING and snapshot.game_over:
             self._show_result(snapshot)
+        settings = self._save_store.settings
         if snapshot.mode is GameMode.TIMED:
             clock_line = (
                 f"剩余时间    "
@@ -1797,20 +2270,26 @@ class GameController(Entity):
             )
         else:
             clock_line = f"已用时间    {_format_elapsed(snapshot.elapsed_time_ms)}"
-        self._stats_text.text = (
-            f"分数          {snapshot.score}\n"
-            f"等级          {snapshot.level}\n"
-            f"累计消层      {snapshot.total_cleared_layers}\n"
-            f"连击          x{snapshot.combo}   本次加分 +{snapshot.combo_bonus}\n"
-            f"{clock_line}\n"
-            f"模式          {MODE_LABELS[snapshot.mode]}\n"
-            f"难度          {DIFFICULTY_LABELS[snapshot.difficulty]}"
-            f"\n暂存          {self._held_state_text(snapshot)}"
+        stats_lines = [
+            f"分数          {snapshot.score}",
+            f"等级          {snapshot.level}",
+            f"累计消层      {snapshot.total_cleared_layers}",
+            f"连击          x{snapshot.combo}   本次加分 +{snapshot.combo_bonus}",
+        ]
+        if bool(settings.get("show_timer", True)):
+            stats_lines.append(clock_line)
+        stats_lines.extend(
+            [
+                f"模式          {MODE_LABELS[snapshot.mode]}",
+                f"难度          {DIFFICULTY_LABELS[snapshot.difficulty]}",
+                f"暂存          {self._held_state_text(snapshot)}",
+            ]
         )
+        self._stats_text.text = "\n".join(stats_lines)
 
         ghost_tetracube = snapshot.ghost_tetracube
         show_ghost = bool(
-            self._save_store.settings.get("ghost_piece", True)
+            settings.get("ghost_piece", True)
         )
         ghost = (
             {}
@@ -1851,15 +2330,19 @@ class GameController(Entity):
             parent=self,
             scale=CELL_SCALE,
         )
+        show_preview = (
+            bool(settings.get("next_preview", True))
+            and self._view in _IN_GAME_VIEWS
+        )
+        self._preview_root.enabled = show_preview
         self._preview_kind = self._sync_preview(
             self._preview_root,
             self._preview_cubes,
             self._preview_kind,
-            snapshot.next_kind,
+            snapshot.next_kind if show_preview else None,
         )
         self._preview_label.enabled = (
-            snapshot.next_kind is not None
-            and self._view in _IN_GAME_VIEWS
+            show_preview and snapshot.next_kind is not None
         )
 
     @staticmethod
