@@ -177,6 +177,21 @@ def _anchor(cells: frozenset[Cell]) -> Cell:
     )
 
 
+def _translated_active(
+    active: ActiveTetracube, dx: int, dy: int, dz: int
+) -> ActiveTetracube:
+    anchor = active.anchor
+    pivot = active.pivot
+    return ActiveTetracube(
+        kind=active.kind,
+        anchor=(anchor[0] + dx, anchor[1] + dy, anchor[2] + dz),
+        cells=frozenset(
+            (x + dx, y + dy, z + dz) for x, y, z in active.cells
+        ),
+        pivot=(pivot[0] + dx, pivot[1] + dy, pivot[2] + dz),
+    )
+
+
 def _rotate_cells(
     cells: frozenset[Cell],
     pivot: Cell,
@@ -326,25 +341,13 @@ class GameSession:
             return None
         drop = 0
         while True:
-            shifted = frozenset(
-                (x, y, z - drop - 1)
-                for x, y, z in self._active.cells
-            )
-            if not self._fits(shifted):
+            shifted = _translated_active(self._active, 0, 0, -drop - 1)
+            if not self._fits(shifted.cells):
                 break
             drop += 1
         if drop == 0:
             return self._active
-        anchor = self._active.anchor
-        pivot = self._active.pivot
-        return ActiveTetracube(
-            kind=self._active.kind,
-            anchor=(anchor[0], anchor[1], anchor[2] - drop),
-            cells=frozenset(
-                (x, y, z - drop) for x, y, z in self._active.cells
-            ),
-            pivot=(pivot[0], pivot[1], pivot[2] - drop),
-        )
+        return _translated_active(self._active, 0, 0, -drop)
 
     def drain_events(self) -> tuple[GameEvent, ...]:
         """Return and clear the one-shot events since the last drain."""
@@ -667,19 +670,10 @@ class GameSession:
     def _try_shift(self, dx: int, dy: int, dz: int) -> bool:
         if self._game_over or self._active is None:
             return False
-        shifted = frozenset(
-            (x + dx, y + dy, z + dz) for x, y, z in self._active.cells
-        )
-        if not self._fits(shifted):
+        shifted = _translated_active(self._active, dx, dy, dz)
+        if not self._fits(shifted.cells):
             return False
-        anchor = self._active.anchor
-        pivot = self._active.pivot
-        self._active = ActiveTetracube(
-            kind=self._active.kind,
-            anchor=(anchor[0] + dx, anchor[1] + dy, anchor[2] + dz),
-            cells=shifted,
-            pivot=(pivot[0] + dx, pivot[1] + dy, pivot[2] + dz),
-        )
+        self._active = shifted
         return True
 
     def _fall_one_cell(self) -> bool:

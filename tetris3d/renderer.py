@@ -369,7 +369,6 @@ def cell_to_world(cell: Cell) -> tuple[float, float, float]:
 
 def _make_cube(
     cell: Cell,
-    kind: TetracubeKind,
     *,
     parent: Entity,
     scale: float,
@@ -403,7 +402,6 @@ def _sync_cubes(
         if current is None:
             entity = _make_cube(
                 cell,
-                kind,
                 parent=parent,
                 scale=scale,
                 cube_color=colors[kind],
@@ -1652,11 +1650,11 @@ class GameController(Entity):
             print(f"Tetris3D: 无法生成音效文件：{exc}")
             self._sound_files = {}
 
-    def _play_sound(self, event: GameEventKind) -> None:
+    def _play_sound(self, event: GameEvent) -> None:
         settings = self._save_store.settings
         if not bool(settings.get("sound_enabled", True)):
             return
-        clip_path = self._sound_files.get(event)
+        clip_path = self._sound_files.get(event.kind)
         if clip_path is None or self._audio_unavailable:
             return
         try:
@@ -1666,10 +1664,14 @@ class GameController(Entity):
         volume = max(0.0, min(1.0, master_volume))
         if volume <= 0.0:
             return
+        pitch = 1.0
+        if event.kind is GameEventKind.COMBO:
+            pitch = 1.0 + 0.08 * min(max(event.combo - 2, 0), 6)
         try:
             Audio(
                 clip_path,
                 volume=volume,
+                pitch=pitch,
                 autoplay=True,
                 auto_destroy=True,
             )
@@ -1679,7 +1681,7 @@ class GameController(Entity):
             print(f"Tetris3D: 无法播放音效：{exc}")
 
     def _handle_game_event(self, event: GameEvent) -> None:
-        self._play_sound(event.kind)
+        self._play_sound(event)
         if event.kind is GameEventKind.LAYER_CLEAR and event.cleared_layers:
             self._spawn_layer_effects(event.cleared_layers)
 

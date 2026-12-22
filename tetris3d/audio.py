@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import wave
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final, TypeAlias
@@ -13,16 +14,6 @@ from tetris3d.rules.game import GameEventKind
 
 SAMPLE_RATE: Final[int] = 44100
 SOUND_DIRECTORY_NAME: Final[str] = "sounds"
-SOUND_FILENAMES: Final[Mapping[GameEventKind, str]] = MappingProxyType(
-    {
-        GameEventKind.ROTATE: "rotate.wav",
-        GameEventKind.LOCK: "lock.wav",
-        GameEventKind.LAYER_CLEAR: "clear.wav",
-        GameEventKind.COMBO: "combo.wav",
-        GameEventKind.TOP_OUT: "top_out.wav",
-        GameEventKind.TIME_UP: "time_up.wav",
-    }
-)
 
 Samples: TypeAlias = NDArray[np.float64]
 
@@ -162,23 +153,35 @@ def _time_up_sound() -> Samples:
     return _finish(_mix(0.6, parts))
 
 
+@dataclass(frozen=True)
+class SoundSpec:
+    filename: str
+    build: Callable[[], Samples]
+
+
+SOUND_SPECS: Final[Mapping[GameEventKind, SoundSpec]] = MappingProxyType(
+    {
+        GameEventKind.ROTATE: SoundSpec("rotate.wav", _rotate_sound),
+        GameEventKind.LOCK: SoundSpec("lock.wav", _lock_sound),
+        GameEventKind.LAYER_CLEAR: SoundSpec(
+            "clear.wav", _layer_clear_sound
+        ),
+        GameEventKind.COMBO: SoundSpec("combo.wav", _combo_sound),
+        GameEventKind.TOP_OUT: SoundSpec("top_out.wav", _top_out_sound),
+        GameEventKind.TIME_UP: SoundSpec("time_up.wav", _time_up_sound),
+    }
+)
+SOUND_FILENAMES: Final[Mapping[GameEventKind, str]] = MappingProxyType(
+    {event: spec.filename for event, spec in SOUND_SPECS.items()}
+)
+
+
 def synthesize(event: GameEventKind) -> Samples:
     """Return mono float samples in [-1, 1] for one gameplay event."""
-    match event:
-        case GameEventKind.ROTATE:
-            return _rotate_sound()
-        case GameEventKind.LOCK:
-            return _lock_sound()
-        case GameEventKind.LAYER_CLEAR:
-            return _layer_clear_sound()
-        case GameEventKind.COMBO:
-            return _combo_sound()
-        case GameEventKind.TOP_OUT:
-            return _top_out_sound()
-        case GameEventKind.TIME_UP:
-            return _time_up_sound()
-        case _:
-            raise ValueError(f"no sound is defined for {event!r}")
+    spec = SOUND_SPECS.get(event)
+    if spec is None:
+        raise ValueError(f"no sound is defined for {event!r}")
+    return spec.build()
 
 
 def _pcm16(samples: Samples) -> bytes:
@@ -202,8 +205,8 @@ def write_sound_files(directory: str | Path) -> dict[GameEventKind, Path]:
     target = Path(directory)
     target.mkdir(parents=True, exist_ok=True)
     written: dict[GameEventKind, Path] = {}
-    for event, filename in SOUND_FILENAMES.items():
-        path = target / filename
-        write_wav(path, synthesize(event))
+    for event, spec in SOUND_SPECS.items():
+        path = target / spec.filename
+        write_wav(path, spec.build())
         written[event] = path
     return written
