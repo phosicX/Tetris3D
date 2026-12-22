@@ -272,9 +272,9 @@ class GameController(Entity):
         Text(
             text="WASD: move    SPACE: hard drop",
             parent=camera.ui,
-            origin=(0, 0),
-            position=(0, -0.46),
-            scale=1.1,
+            origin=(-0.5, 0.5),
+            position=(-0.86, -0.47),
+            scale=1.0,
             color=color.rgba32(190, 220, 255, 220),
         )
         self._game_over_text = Text(
