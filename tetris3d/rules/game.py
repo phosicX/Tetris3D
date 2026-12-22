@@ -76,6 +76,24 @@ class EndReason(StrEnum):
     TIME_UP = "time_up"
 
 
+class GameEventKind(StrEnum):
+    ROTATE = "rotate"
+    LOCK = "lock"
+    LAYER_CLEAR = "layer_clear"
+    COMBO = "combo"
+    TOP_OUT = "top_out"
+    TIME_UP = "time_up"
+
+
+@dataclass(frozen=True)
+class GameEvent:
+    """A one-shot gameplay occurrence for audio and visual feedback."""
+
+    kind: GameEventKind
+    cleared_layers: tuple[int, ...] = ()
+    combo: int = 0
+
+
 @dataclass(frozen=True)
 class ActiveTetracube:
     """The 落块 currently being controlled.
@@ -103,6 +121,7 @@ class GameSnapshot:
     board_depth: int
     board_height: int
     active_tetracube: ActiveTetracube | None
+    ghost_tetracube: ActiveTetracube | None
     locked_cubes: frozenset[LockedCube]
     next_kind: TetracubeKind | None
     held_kind: TetracubeKind | None
@@ -261,6 +280,7 @@ class GameSession:
         self._lock_elapsed_ms = 0.0
         self._lock_resets = 0
         self._soft_drop = False
+        self._events: list[GameEvent] = []
         self._spawn_next_tetracube()
 
     def snapshot(self) -> GameSnapshot:
@@ -269,6 +289,7 @@ class GameSession:
             board_depth=BOARD_DEPTH,
             board_height=BOARD_HEIGHT,
             active_tetracube=self._active,
+            ghost_tetracube=self._ghost_tetracube(),
             locked_cubes=frozenset(
                 LockedCube(cell=cell, kind=kind)
                 for cell, kind in self._locked.items()
@@ -298,6 +319,41 @@ class GameSession:
             elapsed_time_ms=max(0, int(self._elapsed_time_ms + 1e-9)),
             paused=self._paused,
         )
+
+    def _ghost_tetracube(self) -> ActiveTetracube | None:
+        """Project the active tetracube straight down to its landing spot."""
+        if self._active is None:
+            return None
+        drop = 0
+        while True:
+            shifted = frozenset(
+                (x, y, z - drop - 1)
+                for x, y, z in self._active.cells
+            )
+            if not self._fits(shifted):
+                break
+            drop += 1
+        if drop == 0:
+            return self._active
+        anchor = self._active.anchor
+        pivot = self._active.pivot
+        return ActiveTetracube(
+            kind=self._active.kind,
+            anchor=(anchor[0], anchor[1], anchor[2] - drop),
+            cells=frozenset(
+                (x, y, z - drop) for x, y, z in self._active.cells
+            ),
+            pivot=(pivot[0], pivot[1], pivot[2] - drop),
+        )
+
+    def drain_events(self) -> tuple[GameEvent, ...]:
+        """Return and clear the one-shot events since the last drain."""
+        events = tuple(self._events)
+        self._events.clear()
+        return events
+
+    def _emit(self, event: GameEvent) -> None:
+        self._events.append(event)
 
     def tick(self, elapsed_ms: int) -> None:
         """Advance simulated time by ``elapsed_ms`` milliseconds."""
@@ -379,6 +435,7 @@ class GameSession:
         self._game_over = True
         self._end_reason = EndReason.TIME_UP
         self._paused = False
+        self._emit(GameEvent(GameEventKind.TIME_UP))
 
     def pause(self) -> bool:
         """Freeze gameplay and the timer. Returns whether state changed."""
@@ -481,6 +538,7 @@ class GameSession:
         if self._fits(rotated):
             self._set_active_cells(rotated)
             self._update_grounded_lock_after_adjustment(was_grounded)
+            self._emit(GameEvent(GameEventKind.ROTATE))
             return True
         for dx, dy, dz in self._kick_offsets:
             kicked = frozenset(
@@ -489,6 +547,7 @@ class GameSession:
             if self._fits(kicked):
                 self._set_active_cells(kicked, (dx, dy, dz))
                 self._update_grounded_lock_after_adjustment(was_grounded)
+                self._emit(GameEvent(GameEventKind.ROTATE))
                 return True
         return False
 
@@ -548,6 +607,7 @@ class GameSession:
         for cell in self._active.cells:
             self._locked[cell] = self._active.kind
         self._active = None
+        self._emit(GameEvent(GameEventKind.LOCK))
         level_before_clear = self._level
         cleared = self._clear_completed_layers()
         if cleared:
@@ -555,6 +615,9 @@ class GameSession:
             self._combo += 1
             self._max_combo = max(self._max_combo, self._combo)
             if self._combo >= 2:
+                self._emit(
+                    GameEvent(GameEventKind.COMBO, combo=self._combo)
+                )
                 self._combo_bonus = (
                     COMBO_BONUS_STEP
                     * (self._combo - 1)
@@ -593,6 +656,12 @@ class GameSession:
             survivors[(x, y, z - drop)] = kind
         self._locked = survivors
         self._total_cleared_layers += len(completed)
+        self._emit(
+            GameEvent(
+                GameEventKind.LAYER_CLEAR,
+                cleared_layers=tuple(completed),
+            )
+        )
         return len(completed)
 
     def _try_shift(self, dx: int, dy: int, dz: int) -> bool:
@@ -650,6 +719,7 @@ class GameSession:
             self._next_kind = None
             self._game_over = True
             self._end_reason = EndReason.TOP_OUT
+            self._emit(GameEvent(GameEventKind.TOP_OUT))
             return False
         self._active = ActiveTetracube(
             kind=kind,

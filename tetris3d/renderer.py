@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import math
 import os
+import random
 import tkinter
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
@@ -11,6 +13,7 @@ from tkinter import filedialog, messagebox
 
 from panda3d.core import NodePath, Point3, Vec3
 from ursina import (
+    Audio,
     Button,
     Entity,
     InputField,
@@ -28,6 +31,7 @@ from ursina import (
 )
 from ursina.shaders import unlit_shader
 
+from tetris3d.audio import SOUND_DIRECTORY_NAME, write_sound_files
 from tetris3d.camera import (
     DEFAULT_SENSITIVITY,
     CameraRig,
@@ -38,6 +42,8 @@ from tetris3d.rules.game import (
     BOARD_HEIGHT,
     BOARD_WIDTH,
     EndReason,
+    GameEvent,
+    GameEventKind,
     GameSession,
     GameSnapshot,
     RotationAxis,
@@ -144,7 +150,46 @@ SHAPE_COLORS = {
     TetracubeKind.REVERSED_V: color.rgba32(70, 205, 185),
 }
 
+GHOST_SCALE = CELL_SCALE * 0.86
+GHOST_COLORS = {
+    kind: color.rgba(base.r, base.g, base.b, 0.34)
+    for kind, base in SHAPE_COLORS.items()
+}
+LAYER_FLASH_RGB = (205, 240, 255)
+LAYER_FLASH_PEAK_ALPHA = 170
+LAYER_FLASH_DURATION = 0.32
+PARTICLES_PER_LAYER = 26
+PARTICLE_GRAVITY = 9.0
+PARTICLE_MAX_DT = 0.05
+PARTICLE_RGBS = tuple(
+    (
+        int(round(base.r * 255)),
+        int(round(base.g * 255)),
+        int(round(base.b * 255)),
+    )
+    for base in SHAPE_COLORS.values()
+)
+
 type CubeEntity = tuple[Entity, TetracubeKind]
+
+
+@dataclass
+class _FlashEffect:
+    entity: Entity
+    elapsed: float
+    duration: float
+    rgb: tuple[int, int, int]
+    peak_alpha: int
+
+
+@dataclass
+class _ParticleEffect:
+    entity: Entity
+    velocity: tuple[float, float, float]
+    age: float
+    lifetime: float
+    base_scale: float
+    rgb: tuple[int, int, int]
 
 
 class _View(StrEnum):
@@ -328,11 +373,12 @@ def _make_cube(
     *,
     parent: Entity,
     scale: float,
+    cube_color: object,
 ) -> Entity:
     return Entity(
         parent=parent,
         model="cube",
-        color=SHAPE_COLORS[kind],
+        color=cube_color,
         position=cell_to_world(cell),
         scale=(scale, scale, scale),
         shader=unlit_shader,
@@ -345,6 +391,7 @@ def _sync_cubes(
     *,
     parent: Entity,
     scale: float,
+    colors: Mapping[TetracubeKind, object] = SHAPE_COLORS,
 ) -> None:
     for cell in list(existing):
         if cell not in desired:
@@ -354,10 +401,16 @@ def _sync_cubes(
     for cell, kind in desired.items():
         current = existing.get(cell)
         if current is None:
-            entity = _make_cube(cell, kind, parent=parent, scale=scale)
+            entity = _make_cube(
+                cell,
+                kind,
+                parent=parent,
+                scale=scale,
+                cube_color=colors[kind],
+            )
             existing[cell] = (entity, kind)
         elif current[1] is not kind:
-            current[0].color = SHAPE_COLORS[kind]
+            current[0].color = colors[kind]
             existing[cell] = (current[0], kind)
 
 
@@ -375,6 +428,7 @@ class GameController(Entity):
         _configure_fonts()
         super().__init__(parent=scene)
         self.session = session or GameSession()
+        self.session.drain_events()  # Ignore history of an injected session.
         self._save_store = save_store or SaveStore()
         self._result_recorded = False
         self._difficulty_curves = difficulty_curves
@@ -390,6 +444,11 @@ class GameController(Entity):
         self._view = _View.MAIN_MENU
         self._locked_entities: dict[Cell, CubeEntity] = {}
         self._active_entities: dict[Cell, CubeEntity] = {}
+        self._ghost_entities: dict[Cell, CubeEntity] = {}
+        self._flash_effects: list[_FlashEffect] = []
+        self._particle_effects: list[_ParticleEffect] = []
+        self._sound_files: dict[GameEventKind, Path] = {}
+        self._audio_unavailable = False
         self._difficulty_buttons: dict[Difficulty, Button] = {}
         self._mode_buttons: dict[GameMode, Button] = {}
         self._preset_buttons: dict[int, Button] = {}
@@ -405,6 +464,7 @@ class GameController(Entity):
         self._build_pause_settings_panel()
         self._build_result_panel()
         self._build_leaderboard_panel()
+        self._prepare_sounds()
         self._set_view(_View.MAIN_MENU)
         self._refresh_setup_controls()
         self._refresh_view()
@@ -414,6 +474,7 @@ class GameController(Entity):
         if not held_keys["space"]:
             self._space_held = False
         self._update_camera()
+        self._update_effects(time.dt)
         if self._view is not _View.PLAYING:
             return
         self.session.set_soft_drop(held_keys["left shift"] > 0)
@@ -1327,6 +1388,7 @@ class GameController(Entity):
         self._space_held = False
         self._result_recorded = False
         self._result_record_text.text = ""
+        self._clear_effects()
         self._setup_error_text.enabled = False
         self._custom_time_input.active = False
         self._set_view(_View.PLAYING)
@@ -1581,8 +1643,149 @@ class GameController(Entity):
         )
         self._result_record_text.color = ACCENT_COLOR
 
+    def _prepare_sounds(self) -> None:
+        try:
+            self._sound_files = write_sound_files(
+                self._save_store.path.parent / SOUND_DIRECTORY_NAME
+            )
+        except OSError as exc:
+            print(f"Tetris3D: 无法生成音效文件：{exc}")
+            self._sound_files = {}
+
+    def _play_sound(self, event: GameEventKind) -> None:
+        settings = self._save_store.settings
+        if not bool(settings.get("sound_enabled", True)):
+            return
+        clip_path = self._sound_files.get(event)
+        if clip_path is None or self._audio_unavailable:
+            return
+        try:
+            master_volume = float(settings.get("master_volume", 0.8))
+        except (TypeError, ValueError):
+            master_volume = 0.8
+        volume = max(0.0, min(1.0, master_volume))
+        if volume <= 0.0:
+            return
+        try:
+            Audio(
+                clip_path,
+                volume=volume,
+                autoplay=True,
+                auto_destroy=True,
+            )
+        except Exception as exc:
+            # Missing audio devices surface as backend-specific exceptions.
+            self._audio_unavailable = True
+            print(f"Tetris3D: 无法播放音效：{exc}")
+
+    def _handle_game_event(self, event: GameEvent) -> None:
+        self._play_sound(event.kind)
+        if event.kind is GameEventKind.LAYER_CLEAR and event.cleared_layers:
+            self._spawn_layer_effects(event.cleared_layers)
+
+    def _spawn_layer_effects(self, layers: tuple[int, ...]) -> None:
+        for layer in layers:
+            flash = Entity(
+                parent=self,
+                model="cube",
+                name="layer_flash",
+                position=(0.0, layer + 0.5, 0.0),
+                scale=(BOARD_WIDTH + 0.04, 0.86, BOARD_DEPTH + 0.04),
+                color=color.rgba32(
+                    *LAYER_FLASH_RGB, LAYER_FLASH_PEAK_ALPHA
+                ),
+                shader=unlit_shader,
+            )
+            self._flash_effects.append(
+                _FlashEffect(
+                    entity=flash,
+                    elapsed=0.0,
+                    duration=LAYER_FLASH_DURATION,
+                    rgb=LAYER_FLASH_RGB,
+                    peak_alpha=LAYER_FLASH_PEAK_ALPHA,
+                )
+            )
+            for _ in range(PARTICLES_PER_LAYER):
+                cell_x = random.randrange(BOARD_WIDTH)
+                cell_y = random.randrange(BOARD_DEPTH)
+                x, y, z = cell_to_world((cell_x, cell_y, layer))
+                x += random.uniform(-0.3, 0.3)
+                z += random.uniform(-0.3, 0.3)
+                rgb = random.choice(PARTICLE_RGBS)
+                base_scale = random.uniform(0.10, 0.22)
+                particle = Entity(
+                    parent=self,
+                    model="cube",
+                    name="clear_particle",
+                    position=(x, y + random.uniform(-0.15, 0.15), z),
+                    scale=(base_scale, base_scale, base_scale),
+                    color=color.rgba32(*rgb, 235),
+                    shader=unlit_shader,
+                )
+                angle = random.uniform(0.0, 2.0 * math.pi)
+                speed = random.uniform(1.0, 3.6)
+                self._particle_effects.append(
+                    _ParticleEffect(
+                        entity=particle,
+                        velocity=(
+                            math.cos(angle) * speed,
+                            random.uniform(1.2, 4.4),
+                            math.sin(angle) * speed,
+                        ),
+                        age=0.0,
+                        lifetime=random.uniform(0.38, 0.8),
+                        base_scale=base_scale,
+                        rgb=rgb,
+                    )
+                )
+
+    def _update_effects(self, dt_seconds: float) -> None:
+        if not self._flash_effects and not self._particle_effects:
+            return
+        delta = max(0.0, min(dt_seconds, PARTICLE_MAX_DT))
+        for flash in list(self._flash_effects):
+            flash.elapsed += delta
+            progress = flash.elapsed / flash.duration
+            if progress >= 1.0:
+                destroy(flash.entity)
+                self._flash_effects.remove(flash)
+                continue
+            red, green, blue = flash.rgb
+            alpha = max(0, int(flash.peak_alpha * (1.0 - progress)))
+            flash.entity.color = color.rgba32(red, green, blue, alpha)
+        for particle in list(self._particle_effects):
+            particle.age += delta
+            if particle.age >= particle.lifetime:
+                destroy(particle.entity)
+                self._particle_effects.remove(particle)
+                continue
+            vx, vy, vz = particle.velocity
+            x, y, z = particle.entity.position
+            particle.velocity = (vx, vy - PARTICLE_GRAVITY * delta, vz)
+            particle.entity.position = (
+                x + vx * delta,
+                y + vy * delta,
+                z + vz * delta,
+            )
+            progress = particle.age / particle.lifetime
+            scale = particle.base_scale * max(0.15, 1.0 - progress * 0.85)
+            particle.entity.scale = (scale, scale, scale)
+            red, green, blue = particle.rgb
+            alpha = int(235 * (1.0 - progress) ** 0.7)
+            particle.entity.color = color.rgba32(red, green, blue, alpha)
+
+    def _clear_effects(self) -> None:
+        for flash in self._flash_effects:
+            destroy(flash.entity)
+        self._flash_effects.clear()
+        for particle in self._particle_effects:
+            destroy(particle.entity)
+        self._particle_effects.clear()
+
     def _refresh_view(self) -> None:
         snapshot = self.session.snapshot()
+        for event in self.session.drain_events():
+            self._handle_game_event(event)
         if self._view is _View.PLAYING and snapshot.game_over:
             self._show_result(snapshot)
         if snapshot.mode is GameMode.TIMED:
@@ -1601,6 +1804,26 @@ class GameController(Entity):
             f"模式          {MODE_LABELS[snapshot.mode]}\n"
             f"难度          {DIFFICULTY_LABELS[snapshot.difficulty]}"
             f"\n暂存          {self._held_state_text(snapshot)}"
+        )
+
+        ghost_tetracube = snapshot.ghost_tetracube
+        show_ghost = bool(
+            self._save_store.settings.get("ghost_piece", True)
+        )
+        ghost = (
+            {}
+            if ghost_tetracube is None or not show_ghost
+            else {
+                cell: ghost_tetracube.kind
+                for cell in ghost_tetracube.cells
+            }
+        )
+        _sync_cubes(
+            self._ghost_entities,
+            ghost,
+            parent=self,
+            scale=GHOST_SCALE,
+            colors=GHOST_COLORS,
         )
 
         locked = {cube.cell: cube.kind for cube in snapshot.locked_cubes}
