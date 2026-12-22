@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Callable, Mapping
 from enum import StrEnum
@@ -17,12 +18,17 @@ from ursina import (
     color,
     destroy,
     held_keys,
+    mouse,
     scene,
     time,
     window,
 )
 from ursina.shaders import unlit_shader
 
+from tetris3d.camera import (
+    DEFAULT_SENSITIVITY,
+    CameraRig,
+)
 from tetris3d.rules.difficulty import Difficulty, FallSpeedCurve
 from tetris3d.rules.game import (
     BOARD_DEPTH,
@@ -45,7 +51,11 @@ from tetris3d.rules.shapes import SHAPES, Cell, TetracubeKind
 WINDOW_SIZE = (1280, 720)
 CELL_SCALE = 0.92
 PREVIEW_SCALE = 0.6
-PREVIEW_POSITION = (-6.5, 11.0, 0.0)
+PREVIEW_DEPTH = 14.0
+PREVIEW_SCREEN_POSITION = (0.62, 0.62)
+CAMERA_TARGET = (0.0, BOARD_HEIGHT / 2.0, 0.0)
+CAMERA_BASE_POSITION = (9.0, 10.0, 15.5)
+CAMERA_FOV = 75
 CJK_FONT_CANDIDATES = (
     "simhei.ttf",
     "msyh.ttc",
@@ -162,6 +172,33 @@ def _format_elapsed(elapsed_ms: int) -> str:
     return _format_clock(max(0, elapsed_ms) // 1000)
 
 
+def _make_camera_rig(
+    sensitivity: float = DEFAULT_SENSITIVITY,
+) -> CameraRig:
+    dx = CAMERA_BASE_POSITION[0] - CAMERA_TARGET[0]
+    dy = CAMERA_BASE_POSITION[1] - CAMERA_TARGET[1]
+    dz = CAMERA_BASE_POSITION[2] - CAMERA_TARGET[2]
+    horizontal = math.hypot(dx, dz)
+    return CameraRig(
+        target=CAMERA_TARGET,
+        distance=math.sqrt(dx * dx + dy * dy + dz * dz),
+        yaw=math.degrees(math.atan2(dx, dz)),
+        pitch=math.degrees(math.atan2(dy, horizontal)),
+        sensitivity=sensitivity,
+    )
+
+
+def _apply_camera_rig(rig: CameraRig) -> None:
+    camera.position = rig.camera_position()
+    # Ursina's Entity.look_at uses a shortest-arc rotation that can roll the
+    # camera; Panda3D's look_at keeps the up axis upright.
+    NodePath.look_at(
+        camera,
+        Point3(*rig.target),
+        Vec3(0, 1, 0),
+    )
+
+
 def cell_to_world(cell: Cell) -> tuple[float, float, float]:
     """Map rules coordinates (x, y, z) to Ursina world coordinates (x, y, z).
 
@@ -223,11 +260,13 @@ class GameController(Entity):
         session: GameSession | None = None,
         *,
         difficulty_curves: Mapping[Difficulty, FallSpeedCurve] | None = None,
+        mouse_sensitivity: float = DEFAULT_SENSITIVITY,
     ) -> None:
         _configure_fonts()
         super().__init__(parent=scene)
         self.session = session or GameSession()
         self._difficulty_curves = difficulty_curves
+        self.camera_rig = _make_camera_rig(mouse_sensitivity)
         snapshot = self.session.snapshot()
         self._pending_difficulty = snapshot.difficulty
         self._pending_mode = snapshot.mode
@@ -256,10 +295,12 @@ class GameController(Entity):
         self._set_view(_View.MAIN_MENU)
         self._refresh_setup_controls()
         self._refresh_view()
+        self._apply_camera()
 
     def update(self) -> None:
         if not held_keys["space"]:
             self._space_held = False
+        self._update_camera()
         if self._view is not _View.PLAYING:
             return
         self.session.set_soft_drop(held_keys["left shift"] > 0)
@@ -270,12 +311,74 @@ class GameController(Entity):
             self.session.tick(whole_ms)
         self._refresh_view()
 
+    def _camera_controls_enabled(self) -> bool:
+        return self._view in (
+            _View.PLAYING,
+            _View.PAUSED,
+            _View.PAUSE_SETTINGS,
+        )
+
+    @staticmethod
+    def _held_direction(positive: str, negative: str) -> float:
+        return (1.0 if held_keys[positive] > 0 else 0.0) - (
+            1.0 if held_keys[negative] > 0 else 0.0
+        )
+
+    def _update_camera(self) -> None:
+        if self._camera_controls_enabled():
+            # The mouse stays visible and uncaptured; only right-button drags
+            # orbit the view.
+            if mouse.right:
+                self.camera_rig.orbit_from_mouse(
+                    mouse.velocity.x,
+                    mouse.velocity.y,
+                )
+            self.camera_rig.orbit_from_keyboard(
+                time.dt,
+                self._held_direction("right arrow", "left arrow"),
+                self._held_direction("up arrow", "down arrow"),
+            )
+            self.camera_rig.zoom_from_keyboard(
+                time.dt,
+                self._held_direction("page up", "page down"),
+            )
+        self._apply_camera()
+
+    def _apply_camera(self) -> None:
+        _apply_camera_rig(self.camera_rig)
+        self._position_preview()
+
+    def set_mouse_sensitivity(self, sensitivity: float) -> None:
+        self.camera_rig.sensitivity = sensitivity
+
+    def _position_preview(self) -> None:
+        half_width = PREVIEW_DEPTH * math.tan(
+            math.radians(camera.fov) / 2.0
+        )
+        half_height = half_width / window.aspect_ratio
+        self._preview_root.position = (
+            PREVIEW_SCREEN_POSITION[0] * half_width,
+            PREVIEW_SCREEN_POSITION[1] * half_height,
+            PREVIEW_DEPTH,
+        )
+
     def input(self, key: str) -> bool:
         if self._custom_time_input.active:
             if key == "escape":
                 self._cancel_custom_time_input()
                 return True
             return False
+
+        if self._camera_controls_enabled() and key in (
+            "scroll up",
+            "scroll down",
+            "wheel_up",
+            "wheel_down",
+        ):
+            zoom_in = key in ("scroll up", "wheel_up")
+            self.camera_rig.zoom_from_wheel(1.0 if zoom_in else -1.0)
+            self._apply_camera()
+            return True
 
         if self._view is _View.MAIN_MENU:
             if key in ("enter", "space"):
@@ -747,20 +850,23 @@ class GameController(Entity):
         Text(
             text=(
                 "移动：A/D 左右，W/S 前后    旋转：Q/E、R/F、T/G\n"
-                "左 Shift 软降    空格 硬降    C 暂存    P/Esc 暂停"
+                "左 Shift 软降    空格 硬降    C 暂存    P/Esc 暂停\n"
+                "视角：右键拖动 / 方向键 环绕与俯仰    "
+                "滚轮 / PageUp/PageDown 缩放"
             ),
             parent=self._hud_root,
             origin=(-0.5, 0.5),
-            position=(-0.86, -0.41),
+            position=(-0.86, -0.36),
             line_height=1.2,
-            scale=0.85,
+            scale=0.82,
             color=MUTED_TEXT_COLOR,
         )
         self._preview_root = Entity(
-            parent=self,
-            position=PREVIEW_POSITION,
+            parent=camera,
+            position=(0, 0, PREVIEW_DEPTH),
             rotation=(0, 35, 0),
         )
+        self._position_preview()
         self._preview_label = Text(
             text="下一个方块",
             parent=self._hud_root,
@@ -1200,15 +1306,8 @@ class GameController(Entity):
 
 def _configure_view() -> None:
     window.color = color.rgb32(7, 10, 19)
-    camera.position = (9.0, 10.0, 15.5)
-    # Ursina's Entity.look_at uses a shortest-arc rotation that can roll the
-    # camera; Panda3D's look_at keeps the up axis upright.
-    NodePath.look_at(
-        camera,
-        Point3(0, BOARD_HEIGHT / 2, 0),
-        Vec3(0, 1, 0),
-    )
-    camera.fov = 75
+    camera.fov = CAMERA_FOV
+    _apply_camera_rig(_make_camera_rig())
 
 
 def main() -> None:
