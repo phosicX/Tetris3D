@@ -144,6 +144,19 @@ class _View(StrEnum):
     RESULT = "result"
 
 
+_IN_GAME_VIEWS = (
+    _View.PLAYING,
+    _View.PAUSED,
+    _View.PAUSE_SETTINGS,
+)
+WHEEL_ZOOM_DIRECTIONS = {
+    "scroll up": 1.0,
+    "scroll down": -1.0,
+    "wheel_up": 1.0,
+    "wheel_down": -1.0,
+}
+
+
 def _configure_fonts() -> None:
     windows_fonts = (
         Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
@@ -266,7 +279,7 @@ class GameController(Entity):
         super().__init__(parent=scene)
         self.session = session or GameSession()
         self._difficulty_curves = difficulty_curves
-        self.camera_rig = _make_camera_rig(mouse_sensitivity)
+        self._camera_rig = _make_camera_rig(mouse_sensitivity)
         snapshot = self.session.snapshot()
         self._pending_difficulty = snapshot.difficulty
         self._pending_mode = snapshot.mode
@@ -312,11 +325,7 @@ class GameController(Entity):
         self._refresh_view()
 
     def _camera_controls_enabled(self) -> bool:
-        return self._view in (
-            _View.PLAYING,
-            _View.PAUSED,
-            _View.PAUSE_SETTINGS,
-        )
+        return self._view in _IN_GAME_VIEWS
 
     @staticmethod
     def _held_direction(positive: str, negative: str) -> float:
@@ -329,27 +338,24 @@ class GameController(Entity):
             # The mouse stays visible and uncaptured; only right-button drags
             # orbit the view.
             if mouse.right:
-                self.camera_rig.orbit_from_mouse(
+                self._camera_rig.orbit_from_mouse(
                     mouse.velocity.x,
-                    mouse.velocity.y,
+                    mouse.velocity.y * window.aspect_ratio,
                 )
-            self.camera_rig.orbit_from_keyboard(
+            self._camera_rig.orbit_from_keyboard(
                 time.dt,
                 self._held_direction("right arrow", "left arrow"),
                 self._held_direction("up arrow", "down arrow"),
             )
-            self.camera_rig.zoom_from_keyboard(
+            self._camera_rig.zoom_from_keyboard(
                 time.dt,
                 self._held_direction("page up", "page down"),
             )
         self._apply_camera()
 
     def _apply_camera(self) -> None:
-        _apply_camera_rig(self.camera_rig)
+        _apply_camera_rig(self._camera_rig)
         self._position_preview()
-
-    def set_mouse_sensitivity(self, sensitivity: float) -> None:
-        self.camera_rig.sensitivity = sensitivity
 
     def _position_preview(self) -> None:
         half_width = PREVIEW_DEPTH * math.tan(
@@ -369,14 +375,9 @@ class GameController(Entity):
                 return True
             return False
 
-        if self._camera_controls_enabled() and key in (
-            "scroll up",
-            "scroll down",
-            "wheel_up",
-            "wheel_down",
-        ):
-            zoom_in = key in ("scroll up", "wheel_up")
-            self.camera_rig.zoom_from_wheel(1.0 if zoom_in else -1.0)
+        zoom_direction = WHEEL_ZOOM_DIRECTIONS.get(key)
+        if self._camera_controls_enabled() and zoom_direction is not None:
+            self._camera_rig.zoom_from_wheel(zoom_direction)
             self._apply_camera()
             return True
 
@@ -883,11 +884,7 @@ class GameController(Entity):
         self._pause_panel.enabled = view is _View.PAUSED
         self._pause_settings_panel.enabled = view is _View.PAUSE_SETTINGS
         self._result_panel.enabled = view is _View.RESULT
-        show_hud = view in (
-            _View.PLAYING,
-            _View.PAUSED,
-            _View.PAUSE_SETTINGS,
-        )
+        show_hud = view in _IN_GAME_VIEWS
         self._hud_root.enabled = show_hud
         self._preview_root.enabled = show_hud
         if view is not _View.SETUP:
@@ -1290,8 +1287,7 @@ class GameController(Entity):
         )
         self._preview_label.enabled = (
             snapshot.next_kind is not None
-            and self._view
-            in (_View.PLAYING, _View.PAUSED, _View.PAUSE_SETTINGS)
+            and self._view in _IN_GAME_VIEWS
         )
 
     @staticmethod
