@@ -17,7 +17,7 @@ pip install -r requirements-dev.txt
 .\.venv\Scripts\python.exe -m tetris3d
 ```
 
-控制：`W`/`S` 沿深度前后移动，`A`/`D` 沿宽度左右移动；`Q`/`E` 绕竖轴（Z）旋转，`R`/`F` 绕左右轴（X）旋转，`T`/`G` 绕前后轴（Y）旋转；按住左 Shift 软降，空格硬降，`C` 暂存。HUD 显示下一个方块与暂存方块的 3D 预览。
+控制：`W`/`S` 沿深度前后移动，`A`/`D` 沿宽度左右移动；`Q`/`E` 绕竖轴（Z）旋转，`R`/`F` 绕左右轴（X）旋转，`T`/`G` 绕前后轴（Y）旋转；按住左 Shift 软降，空格硬降，`C` 暂存。HUD 显示下一个方块的 3D 预览。
 
 ## 测试
 

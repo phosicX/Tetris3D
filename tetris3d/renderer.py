@@ -22,21 +22,22 @@ from tetris3d.rules.game import (
     GameSession,
     RotationAxis,
 )
-from tetris3d.rules.shapes import (
-    SHAPE_RGB,
-    SHAPES,
-    Cell,
-    TetracubeKind,
-)
+from tetris3d.rules.shapes import SHAPES, Cell, TetracubeKind
 
 WINDOW_SIZE = (1280, 720)
 CELL_SCALE = 0.92
 PREVIEW_SCALE = 0.6
-NEXT_PREVIEW_POSITION = (-6.5, 11.0, 0.0)
-HOLD_PREVIEW_POSITION = (6.5, 11.0, 0.0)
+PREVIEW_POSITION = (-6.5, 11.0, 0.0)
 
 SHAPE_COLORS = {
-    kind: color.rgba32(*rgb) for kind, rgb in SHAPE_RGB.items()
+    TetracubeKind.I: color.rgba32(80, 220, 255),
+    TetracubeKind.O: color.rgba32(255, 214, 70),
+    TetracubeKind.T: color.rgba32(190, 110, 255),
+    TetracubeKind.L: color.rgba32(255, 150, 70),
+    TetracubeKind.S: color.rgba32(110, 225, 125),
+    TetracubeKind.W: color.rgba32(100, 145, 255),
+    TetracubeKind.V: color.rgba32(255, 105, 125),
+    TetracubeKind.REVERSED_V: color.rgba32(70, 205, 185),
 }
 
 type CubeEntity = tuple[Entity, TetracubeKind]
@@ -103,10 +104,8 @@ class GameController(Entity):
         self.session = session
         self._locked_entities: dict[Cell, CubeEntity] = {}
         self._active_entities: dict[Cell, CubeEntity] = {}
-        self._next_preview_kind: TetracubeKind | None = None
-        self._held_preview_kind: TetracubeKind | None = None
-        self._next_preview_cubes: list[Entity] = []
-        self._held_preview_cubes: list[Entity] = []
+        self._preview_kind: TetracubeKind | None = None
+        self._preview_cubes: list[Entity] = []
         self._elapsed_ms = 0.0
         self._game_over_shown = False
         self._space_held = False
@@ -123,8 +122,6 @@ class GameController(Entity):
         if whole_ms > 0:
             self._elapsed_ms -= whole_ms
             self.session.tick(whole_ms)
-        self._next_preview_root.rotation_y += time.dt * 30.0
-        self._hold_preview_root.rotation_y += time.dt * 30.0
         self._sync_visuals()
 
     def input(self, key: str) -> bool:
@@ -305,7 +302,7 @@ class GameController(Entity):
         Text(
             text=(
                 "A/D: left/right   W/S: forward/back   Q/E: yaw   "
-                "R/F: roll   T/G: pitch\n"
+                "R/F: pitch   T/G: roll\n"
                 "LEFT SHIFT: soft drop   SPACE: hard drop   C: hold"
             ),
             parent=camera.ui,
@@ -314,29 +311,16 @@ class GameController(Entity):
             scale=0.85,
             color=color.rgba32(190, 220, 255, 220),
         )
-        self._next_preview_root = Entity(
+        self._preview_root = Entity(
             parent=self,
-            position=NEXT_PREVIEW_POSITION,
+            position=PREVIEW_POSITION,
             rotation=(0, 35, 0),
         )
-        self._hold_preview_root = Entity(
-            parent=self,
-            position=HOLD_PREVIEW_POSITION,
-            rotation=(0, 35, 0),
-        )
-        self._next_preview_label = Text(
-            text="NEXT",
+        self._preview_label = Text(
+            text="PREVIEW",
             parent=camera.ui,
             origin=(0, 0),
             position=(0.58, 0.40),
-            scale=1.6,
-            color=color.rgba32(190, 220, 255, 230),
-        )
-        self._hold_preview_label = Text(
-            text="HOLD",
-            parent=camera.ui,
-            origin=(0, 0),
-            position=(-0.68, 0.40),
             scale=1.6,
             color=color.rgba32(190, 220, 255, 230),
         )
@@ -418,20 +402,13 @@ class GameController(Entity):
             parent=self,
             scale=CELL_SCALE,
         )
-        self._next_preview_kind = self._sync_preview(
-            self._next_preview_root,
-            self._next_preview_cubes,
-            self._next_preview_kind,
+        self._preview_kind = self._sync_preview(
+            self._preview_root,
+            self._preview_cubes,
+            self._preview_kind,
             snapshot.next_kind,
         )
-        self._held_preview_kind = self._sync_preview(
-            self._hold_preview_root,
-            self._held_preview_cubes,
-            self._held_preview_kind,
-            snapshot.held_kind,
-        )
-        self._next_preview_label.enabled = snapshot.next_kind is not None
-        self._hold_preview_label.enabled = snapshot.held_kind is not None
+        self._preview_label.enabled = snapshot.next_kind is not None
 
 
 def _configure_view() -> None:

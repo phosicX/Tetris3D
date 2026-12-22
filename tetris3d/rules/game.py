@@ -5,13 +5,13 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from tetris3d.rules.shapes import SHAPES, Cell, TetracubeKind
-from tetris3d.rules.sources import BagTetracubeSource, TetracubeSource
+from tetris3d.rules.sources import ShuffledTetracubeSource, TetracubeSource
 
 BOARD_WIDTH = 5
 BOARD_DEPTH = 5
 BOARD_HEIGHT = 12
 DEFAULT_FALL_INTERVAL_MS = 600
-LOCK_DELAY_MS = 500
+GROUNDED_LOCK_MS = 500
 MAX_LOCK_RESETS = 15
 SOFT_DROP_SPEEDUP = 20
 
@@ -112,9 +112,9 @@ def _rotation_pivot(cells: frozenset[Cell]) -> Cell:
     ys = [y for _, y, _ in cells]
     zs = [z for _, _, z in cells]
     return (
-        (min(xs) + max(xs)) // 2,
-        (min(ys) + max(ys)) // 2,
-        (min(zs) + max(zs)) // 2,
+        (min(xs) + max(xs) + 1) // 2,
+        (min(ys) + max(ys) + 1) // 2,
+        (min(zs) + max(zs) + 1) // 2,
     )
 
 
@@ -135,7 +135,10 @@ def _rotate_cells(
     px, py, pz = pivot
     rotated: list[Cell] = []
     for x, y, z in cells:
-        rx, ry, rz = x - px, y - py, z - pz
+        # Doubled cell-centre coordinates keep quarter turns on the grid.
+        rx = 2 * x + 1 - 2 * px
+        ry = 2 * y + 1 - 2 * py
+        rz = 2 * z + 1 - 2 * pz
         if axis == RotationAxis.X:
             if direction == 1:
                 ry, rz = -rz, ry
@@ -151,7 +154,13 @@ def _rotate_cells(
                 rx, ry = -ry, rx
             else:
                 rx, ry = ry, -rx
-        rotated.append((rx + px, ry + py, rz + pz))
+        rotated.append(
+            (
+                (rx + 2 * px - 1) // 2,
+                (ry + 2 * py - 1) // 2,
+                (rz + 2 * pz - 1) // 2,
+            )
+        )
     return frozenset(rotated)
 
 
@@ -167,7 +176,9 @@ class GameSession:
     ) -> None:
         if fall_interval_ms <= 0:
             raise ValueError("fall_interval_ms must be positive")
-        self._tetracube_source = tetracube_source or BagTetracubeSource()
+        self._tetracube_source = (
+            tetracube_source or ShuffledTetracubeSource()
+        )
         self._fall_interval_ms = fall_interval_ms
         self._kick_offsets: tuple[Cell, ...] = tuple(
             KICK_OFFSETS if kick_offsets is None else kick_offsets
@@ -217,14 +228,14 @@ class GameSession:
             and self._active is not None
         ):
             if self._is_grounded():
-                time_to_lock = LOCK_DELAY_MS - self._lock_elapsed_ms
+                time_to_lock = GROUNDED_LOCK_MS - self._lock_elapsed_ms
                 if time_to_lock <= 1e-9:
                     self._lock_active()
                     continue
                 step = min(remaining, time_to_lock)
                 self._lock_elapsed_ms += step
                 remaining -= step
-                if self._lock_elapsed_ms >= LOCK_DELAY_MS - 1e-9:
+                if self._lock_elapsed_ms >= GROUNDED_LOCK_MS - 1e-9:
                     self._lock_active()
                 continue
 
@@ -255,7 +266,7 @@ class GameSession:
         was_grounded = self._is_grounded()
         if not self._try_shift(dx, dy, 0):
             return False
-        self._after_piece_adjusted(was_grounded)
+        self._update_grounded_lock_after_adjustment(was_grounded)
         return True
 
     def set_soft_drop(self, held: bool) -> None:
@@ -272,7 +283,7 @@ class GameSession:
         self._fall_elapsed_ms = 0
 
     def hold(self) -> bool:
-        """Store the active tetracube or swap it with the stored one.
+        """Keep the active tetracube in the hold slot or swap it with it.
 
         Each tetracube can be held at most once. Returns whether the hold
         was accepted.
@@ -286,9 +297,9 @@ class GameSession:
                 return False
             self._hold_used = True
             return True
-        stored_kind = self._held_kind
+        held_kind = self._held_kind
         self._held_kind = current_kind
-        if not self._spawn_kind(stored_kind):
+        if not self._spawn_kind(held_kind):
             return False
         self._hold_used = True
         return True
@@ -313,7 +324,7 @@ class GameSession:
         )
         if self._fits(rotated):
             self._set_active_cells(rotated)
-            self._after_piece_adjusted(was_grounded)
+            self._update_grounded_lock_after_adjustment(was_grounded)
             return True
         for dx, dy, dz in self._kick_offsets:
             kicked = frozenset(
@@ -321,7 +332,7 @@ class GameSession:
             )
             if self._fits(kicked):
                 self._set_active_cells(kicked, (dx, dy, dz))
-                self._after_piece_adjusted(was_grounded)
+                self._update_grounded_lock_after_adjustment(was_grounded)
                 return True
         return False
 
@@ -338,19 +349,22 @@ class GameSession:
             return self._fall_interval_ms / SOFT_DROP_SPEEDUP
         return float(self._fall_interval_ms)
 
-    def _after_piece_adjusted(self, was_grounded: bool) -> None:
-        now_grounded = self._is_grounded()
-        if not now_grounded:
-            self._lock_elapsed_ms = 0.0
-            if was_grounded and self._lock_resets < MAX_LOCK_RESETS:
-                self._lock_resets += 1
-            return
+    def _update_grounded_lock_after_adjustment(
+        self, was_grounded: bool
+    ) -> None:
         if was_grounded:
-            if self._lock_resets < MAX_LOCK_RESETS:
-                self._lock_resets += 1
-                self._lock_elapsed_ms = 0.0
+            if self._lock_resets >= MAX_LOCK_RESETS:
+                if not self._is_grounded():
+                    self._lock_elapsed_ms = float(GROUNDED_LOCK_MS)
+                return
+            self._lock_resets += 1
+            self._lock_elapsed_ms = 0.0
             return
-        self._lock_elapsed_ms = 0.0
+        if (
+            self._is_grounded()
+            and self._lock_resets < MAX_LOCK_RESETS
+        ):
+            self._lock_elapsed_ms = 0.0
 
     def _fits(self, cells: frozenset[Cell]) -> bool:
         for x, y, z in cells:

@@ -37,14 +37,3 @@ SHAPES: dict[TetracubeKind, tuple[Cell, ...]] = {
         (0, 1, 1),
     ),
 }
-
-SHAPE_RGB: dict[TetracubeKind, tuple[int, int, int]] = {
-    TetracubeKind.I: (80, 220, 255),
-    TetracubeKind.O: (255, 214, 70),
-    TetracubeKind.T: (190, 110, 255),
-    TetracubeKind.L: (255, 150, 70),
-    TetracubeKind.S: (110, 225, 125),
-    TetracubeKind.W: (100, 145, 255),
-    TetracubeKind.V: (255, 105, 125),
-    TetracubeKind.REVERSED_V: (70, 205, 185),
-}

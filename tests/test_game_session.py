@@ -5,11 +5,17 @@ import pytest
 from tetris3d.rules.game import (
     EndReason,
     GameSession,
-    GameSnapshot,
     LockedCube,
     RotationAxis,
 )
 from tetris3d.rules.shapes import TetracubeKind
+from tests.helpers import (
+    SequenceTetracubes,
+    active_cells as _active_cells,
+    active_z as _active_z,
+    locked_cells_of as _locked_cells,
+    make_session,
+)
 
 O_SPAWN_CELLS = frozenset(
     {(1, 1, 11), (2, 1, 11), (1, 2, 11), (2, 2, 11)}
@@ -17,30 +23,6 @@ O_SPAWN_CELLS = frozenset(
 T_SPAWN_CELLS = frozenset(
     {(1, 1, 11), (2, 1, 11), (3, 1, 11), (2, 2, 11)}
 )
-
-
-class FixedTetracubes:
-    """Deterministic tetracube source for tests."""
-
-    def __init__(self, kind: TetracubeKind) -> None:
-        self._kind = kind
-
-    def next_kind(self) -> TetracubeKind:
-        return self._kind
-
-
-class SequenceTetracubes:
-    """Deterministic tetracube source that yields a fixed sequence."""
-
-    def __init__(self, kinds: list[TetracubeKind]) -> None:
-        self._kinds = list(kinds)
-
-    def next_kind(self) -> TetracubeKind:
-        return self._kinds.pop(0)
-
-
-def make_session() -> GameSession:
-    return GameSession(tetracube_source=FixedTetracubes(TetracubeKind.O))
 
 
 def test_spawns_an_o_tetracube_at_the_top_centre_of_the_board() -> None:
@@ -81,7 +63,7 @@ def test_snapshot_exposes_the_next_tetracube_and_advances_it_on_lock() -> None:
     assert snapshot.next_kind is TetracubeKind.L
 
 
-def test_hold_stores_the_active_tetracube_and_swaps_in_the_next_one() -> None:
+def test_hold_keeps_the_active_tetracube_and_swaps_in_the_next_one() -> None:
     source = SequenceTetracubes(
         [TetracubeKind.O, TetracubeKind.T, TetracubeKind.L, TetracubeKind.I]
     )
@@ -101,7 +83,7 @@ def test_hold_stores_the_active_tetracube_and_swaps_in_the_next_one() -> None:
     assert session.snapshot() == snapshot
 
 
-def test_hold_swaps_the_stored_tetracube_back_at_its_spawn_position() -> None:
+def test_hold_swaps_the_held_tetracube_back_at_its_spawn_position() -> None:
     source = SequenceTetracubes(
         [
             TetracubeKind.O,
@@ -128,17 +110,18 @@ def test_hold_swaps_the_stored_tetracube_back_at_its_spawn_position() -> None:
     assert snapshot.next_kind is TetracubeKind.I
 
 
-def test_hold_restores_the_stored_tetracube_initial_orientation() -> None:
+def test_hold_swaps_an_asymmetric_tetracube_back_in_its_initial_orientation() -> None:
     source = SequenceTetracubes(
         [
-            TetracubeKind.O,
             TetracubeKind.T,
             TetracubeKind.L,
             TetracubeKind.I,
+            TetracubeKind.O,
         ]
     )
     session = GameSession(tetracube_source=source)
-    assert session.rotate(RotationAxis.Z, 1) is True
+    assert session.rotate(RotationAxis.X, 1) is True
+    assert _active_cells(session) != T_SPAWN_CELLS
 
     assert session.hold() is True
     session.hard_drop()
@@ -146,8 +129,8 @@ def test_hold_restores_the_stored_tetracube_initial_orientation() -> None:
 
     active = session.snapshot().active_tetracube
     assert active is not None
-    assert active.kind is TetracubeKind.O
-    assert active.cells == O_SPAWN_CELLS
+    assert active.kind is TetracubeKind.T
+    assert active.cells == T_SPAWN_CELLS
 
 
 def test_tick_moves_the_active_tetracube_down_one_layer_per_fall_interval() -> None:
@@ -296,21 +279,3 @@ def test_snapshot_is_read_only_and_does_not_change_with_the_session() -> None:
     assert snapshot.active_tetracube is not None
     with pytest.raises(AttributeError):
         snapshot.active_tetracube.anchor = (0, 0, 0)  # type: ignore[misc]
-
-
-def _active_cells(session: GameSession) -> frozenset[tuple[int, int, int]]:
-    active = session.snapshot().active_tetracube
-    assert active is not None
-    return active.cells
-
-
-def _active_z(session: GameSession) -> int:
-    active = session.snapshot().active_tetracube
-    assert active is not None
-    assert len(active.cells) == 4
-    assert all(z == active.anchor[2] for _, _, z in active.cells)
-    return active.anchor[2]
-
-
-def _locked_cells(snapshot: GameSnapshot) -> frozenset[tuple[int, int, int]]:
-    return frozenset(cube.cell for cube in snapshot.locked_cubes)

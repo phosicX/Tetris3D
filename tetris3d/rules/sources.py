@@ -26,8 +26,8 @@ class CyclingTetracubeSource:
         return kind
 
 
-class BagTetracubeSource:
-    """Supplies the eight kinds in shuffled bags of eight.
+class ShuffledTetracubeSource:
+    """Supplies the eight kinds in shuffled sets of eight.
 
     The random source is injectable so tests can pin the shuffle order.
     """
@@ -38,7 +38,7 @@ class BagTetracubeSource:
 
     def next_kind(self) -> TetracubeKind:
         if not self._queue:
-            bag = list(TetracubeKind)
-            self._rng.shuffle(bag)
-            self._queue.extend(bag)
+            batch = list(TetracubeKind)
+            self._rng.shuffle(batch)
+            self._queue.extend(batch)
         return self._queue.popleft()
