@@ -8,6 +8,7 @@ from ursina import (
     camera,
     color,
     destroy,
+    held_keys,
     scene,
     time,
     window,
@@ -19,21 +20,23 @@ from tetris3d.rules.game import (
     BOARD_HEIGHT,
     BOARD_WIDTH,
     GameSession,
+    RotationAxis,
 )
-from tetris3d.rules.shapes import Cell, TetracubeKind
+from tetris3d.rules.shapes import (
+    SHAPE_RGB,
+    SHAPES,
+    Cell,
+    TetracubeKind,
+)
 
 WINDOW_SIZE = (1280, 720)
 CELL_SCALE = 0.92
+PREVIEW_SCALE = 0.6
+NEXT_PREVIEW_POSITION = (-6.5, 11.0, 0.0)
+HOLD_PREVIEW_POSITION = (6.5, 11.0, 0.0)
 
 SHAPE_COLORS = {
-    TetracubeKind.I: color.rgba32(80, 220, 255),
-    TetracubeKind.O: color.rgba32(255, 214, 70),
-    TetracubeKind.T: color.rgba32(190, 110, 255),
-    TetracubeKind.L: color.rgba32(255, 150, 70),
-    TetracubeKind.S: color.rgba32(110, 225, 125),
-    TetracubeKind.W: color.rgba32(100, 145, 255),
-    TetracubeKind.V: color.rgba32(255, 105, 125),
-    TetracubeKind.REVERSED_V: color.rgba32(70, 205, 185),
+    kind: color.rgba32(*rgb) for kind, rgb in SHAPE_RGB.items()
 }
 
 type CubeEntity = tuple[Entity, TetracubeKind]
@@ -100,18 +103,28 @@ class GameController(Entity):
         self.session = session
         self._locked_entities: dict[Cell, CubeEntity] = {}
         self._active_entities: dict[Cell, CubeEntity] = {}
+        self._next_preview_kind: TetracubeKind | None = None
+        self._held_preview_kind: TetracubeKind | None = None
+        self._next_preview_cubes: list[Entity] = []
+        self._held_preview_cubes: list[Entity] = []
         self._elapsed_ms = 0.0
         self._game_over_shown = False
+        self._space_held = False
         self._build_board()
         self._build_hud()
         self._sync_visuals()
 
     def update(self) -> None:
+        self.session.set_soft_drop(held_keys["left shift"] > 0)
+        if not held_keys["space"]:
+            self._space_held = False
         self._elapsed_ms += time.dt * 1000.0
         whole_ms = int(self._elapsed_ms)
         if whole_ms > 0:
             self._elapsed_ms -= whole_ms
             self.session.tick(whole_ms)
+        self._next_preview_root.rotation_y += time.dt * 30.0
+        self._hold_preview_root.rotation_y += time.dt * 30.0
         self._sync_visuals()
 
     def input(self, key: str) -> bool:
@@ -124,7 +137,27 @@ class GameController(Entity):
         elif key == "s":
             self.session.move(0, -1)
         elif key == "space":
-            self.session.hard_drop()
+            if not self._space_held:
+                self._space_held = True
+                self.session.hard_drop()
+        elif key == "space up":
+            self._space_held = False
+        elif key == "space hold":
+            return True
+        elif key == "q":
+            self.session.rotate(RotationAxis.Z, -1)
+        elif key == "e":
+            self.session.rotate(RotationAxis.Z, 1)
+        elif key == "r":
+            self.session.rotate(RotationAxis.X, -1)
+        elif key == "f":
+            self.session.rotate(RotationAxis.X, 1)
+        elif key == "t":
+            self.session.rotate(RotationAxis.Y, -1)
+        elif key == "g":
+            self.session.rotate(RotationAxis.Y, 1)
+        elif key == "c":
+            self.session.hold()
         else:
             return False
         self._sync_visuals()
@@ -270,12 +303,42 @@ class GameController(Entity):
 
     def _build_hud(self) -> None:
         Text(
-            text="WASD: move    SPACE: hard drop",
+            text=(
+                "A/D: left/right   W/S: forward/back   Q/E: yaw   "
+                "R/F: roll   T/G: pitch\n"
+                "LEFT SHIFT: soft drop   SPACE: hard drop   C: hold"
+            ),
             parent=camera.ui,
             origin=(-0.5, 0.5),
-            position=(-0.86, -0.47),
-            scale=1.0,
+            position=(-0.86, -0.45),
+            scale=0.85,
             color=color.rgba32(190, 220, 255, 220),
+        )
+        self._next_preview_root = Entity(
+            parent=self,
+            position=NEXT_PREVIEW_POSITION,
+            rotation=(0, 35, 0),
+        )
+        self._hold_preview_root = Entity(
+            parent=self,
+            position=HOLD_PREVIEW_POSITION,
+            rotation=(0, 35, 0),
+        )
+        self._next_preview_label = Text(
+            text="NEXT",
+            parent=camera.ui,
+            origin=(0, 0),
+            position=(0.58, 0.40),
+            scale=1.6,
+            color=color.rgba32(190, 220, 255, 230),
+        )
+        self._hold_preview_label = Text(
+            text="HOLD",
+            parent=camera.ui,
+            origin=(0, 0),
+            position=(-0.68, 0.40),
+            scale=1.6,
+            color=color.rgba32(190, 220, 255, 230),
         )
         self._game_over_text = Text(
             text="TOP OUT",
@@ -286,6 +349,45 @@ class GameController(Entity):
             color=color.rgba32(255, 100, 115, 255),
             enabled=False,
         )
+
+    def _sync_preview(
+        self,
+        root: Entity,
+        cubes: list[Entity],
+        current_kind: TetracubeKind | None,
+        desired_kind: TetracubeKind | None,
+    ) -> TetracubeKind | None:
+        if desired_kind == current_kind:
+            return current_kind
+        for entity in cubes:
+            destroy(entity)
+        cubes.clear()
+        if desired_kind is None:
+            return None
+        cells = SHAPES[desired_kind]
+        xs = [x for x, _, _ in cells]
+        ys = [y for _, y, _ in cells]
+        zs = [z for _, _, z in cells]
+        cx = (min(xs) + max(xs)) / 2
+        cy = (min(ys) + max(ys)) / 2
+        cz = (min(zs) + max(zs)) / 2
+        cube_scale = PREVIEW_SCALE * CELL_SCALE
+        for x, y, z in cells:
+            cubes.append(
+                Entity(
+                    parent=root,
+                    model="cube",
+                    color=SHAPE_COLORS[desired_kind],
+                    position=(
+                        (x - cx) * PREVIEW_SCALE,
+                        (z - cz) * PREVIEW_SCALE,
+                        -(y - cy) * PREVIEW_SCALE,
+                    ),
+                    scale=(cube_scale, cube_scale, cube_scale),
+                    shader=unlit_shader,
+                )
+            )
+        return desired_kind
 
     def _sync_visuals(self) -> None:
         snapshot = self.session.snapshot()
@@ -316,6 +418,20 @@ class GameController(Entity):
             parent=self,
             scale=CELL_SCALE,
         )
+        self._next_preview_kind = self._sync_preview(
+            self._next_preview_root,
+            self._next_preview_cubes,
+            self._next_preview_kind,
+            snapshot.next_kind,
+        )
+        self._held_preview_kind = self._sync_preview(
+            self._hold_preview_root,
+            self._held_preview_cubes,
+            self._held_preview_kind,
+            snapshot.held_kind,
+        )
+        self._next_preview_label.enabled = snapshot.next_kind is not None
+        self._hold_preview_label.enabled = snapshot.held_kind is not None
 
 
 def _configure_view() -> None:

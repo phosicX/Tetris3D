@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import random
+from collections import deque
 from typing import Protocol
 
 from tetris3d.rules.shapes import TetracubeKind
@@ -22,3 +24,21 @@ class CyclingTetracubeSource:
         kind = self._kinds[self._next_index]
         self._next_index = (self._next_index + 1) % len(self._kinds)
         return kind
+
+
+class BagTetracubeSource:
+    """Supplies the eight kinds in shuffled bags of eight.
+
+    The random source is injectable so tests can pin the shuffle order.
+    """
+
+    def __init__(self, rng: random.Random | None = None) -> None:
+        self._rng = rng if rng is not None else random.Random()
+        self._queue: deque[TetracubeKind] = deque()
+
+    def next_kind(self) -> TetracubeKind:
+        if not self._queue:
+            bag = list(TetracubeKind)
+            self._rng.shuffle(bag)
+            self._queue.extend(bag)
+        return self._queue.popleft()

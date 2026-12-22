@@ -2,11 +2,20 @@ from __future__ import annotations
 
 import pytest
 
-from tetris3d.rules.game import EndReason, GameSession, GameSnapshot, LockedCube
+from tetris3d.rules.game import (
+    EndReason,
+    GameSession,
+    GameSnapshot,
+    LockedCube,
+    RotationAxis,
+)
 from tetris3d.rules.shapes import TetracubeKind
 
 O_SPAWN_CELLS = frozenset(
     {(1, 1, 11), (2, 1, 11), (1, 2, 11), (2, 2, 11)}
+)
+T_SPAWN_CELLS = frozenset(
+    {(1, 1, 11), (2, 1, 11), (3, 1, 11), (2, 2, 11)}
 )
 
 
@@ -18,6 +27,16 @@ class FixedTetracubes:
 
     def next_kind(self) -> TetracubeKind:
         return self._kind
+
+
+class SequenceTetracubes:
+    """Deterministic tetracube source that yields a fixed sequence."""
+
+    def __init__(self, kinds: list[TetracubeKind]) -> None:
+        self._kinds = list(kinds)
+
+    def next_kind(self) -> TetracubeKind:
+        return self._kinds.pop(0)
 
 
 def make_session() -> GameSession:
@@ -44,6 +63,91 @@ def test_default_session_spawns_a_four_cube_tetracube() -> None:
     assert snapshot.active_tetracube is not None
     assert len(snapshot.active_tetracube.cells) == 4
     assert snapshot.game_over is False
+
+
+def test_snapshot_exposes_the_next_tetracube_and_advances_it_on_lock() -> None:
+    source = SequenceTetracubes(
+        [TetracubeKind.O, TetracubeKind.T, TetracubeKind.L]
+    )
+    session = GameSession(tetracube_source=source)
+
+    assert session.snapshot().next_kind is TetracubeKind.T
+
+    session.hard_drop()
+
+    snapshot = session.snapshot()
+    assert snapshot.active_tetracube is not None
+    assert snapshot.active_tetracube.kind is TetracubeKind.T
+    assert snapshot.next_kind is TetracubeKind.L
+
+
+def test_hold_stores_the_active_tetracube_and_swaps_in_the_next_one() -> None:
+    source = SequenceTetracubes(
+        [TetracubeKind.O, TetracubeKind.T, TetracubeKind.L, TetracubeKind.I]
+    )
+    session = GameSession(tetracube_source=source)
+
+    assert session.hold() is True
+
+    snapshot = session.snapshot()
+    assert snapshot.held_kind is TetracubeKind.O
+    assert snapshot.hold_used is True
+    assert snapshot.active_tetracube is not None
+    assert snapshot.active_tetracube.kind is TetracubeKind.T
+    assert snapshot.active_tetracube.cells == T_SPAWN_CELLS
+    assert snapshot.next_kind is TetracubeKind.L
+
+    assert session.hold() is False
+    assert session.snapshot() == snapshot
+
+
+def test_hold_swaps_the_stored_tetracube_back_at_its_spawn_position() -> None:
+    source = SequenceTetracubes(
+        [
+            TetracubeKind.O,
+            TetracubeKind.T,
+            TetracubeKind.L,
+            TetracubeKind.I,
+        ]
+    )
+    session = GameSession(tetracube_source=source)
+    assert session.move(1, 0) is True
+
+    assert session.hold() is True
+    session.hard_drop()
+    assert session.snapshot().hold_used is False
+
+    assert session.hold() is True
+
+    snapshot = session.snapshot()
+    assert snapshot.held_kind is TetracubeKind.L
+    assert snapshot.hold_used is True
+    assert snapshot.active_tetracube is not None
+    assert snapshot.active_tetracube.kind is TetracubeKind.O
+    assert snapshot.active_tetracube.cells == O_SPAWN_CELLS
+    assert snapshot.next_kind is TetracubeKind.I
+
+
+def test_hold_restores_the_stored_tetracube_initial_orientation() -> None:
+    source = SequenceTetracubes(
+        [
+            TetracubeKind.O,
+            TetracubeKind.T,
+            TetracubeKind.L,
+            TetracubeKind.I,
+        ]
+    )
+    session = GameSession(tetracube_source=source)
+    assert session.rotate(RotationAxis.Z, 1) is True
+
+    assert session.hold() is True
+    session.hard_drop()
+    assert session.hold() is True
+
+    active = session.snapshot().active_tetracube
+    assert active is not None
+    assert active.kind is TetracubeKind.O
+    assert active.cells == O_SPAWN_CELLS
 
 
 def test_tick_moves_the_active_tetracube_down_one_layer_per_fall_interval() -> None:

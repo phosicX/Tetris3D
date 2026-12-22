@@ -1,15 +1,55 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
 from tetris3d.rules.shapes import SHAPES, Cell, TetracubeKind
-from tetris3d.rules.sources import CyclingTetracubeSource, TetracubeSource
+from tetris3d.rules.sources import BagTetracubeSource, TetracubeSource
 
 BOARD_WIDTH = 5
 BOARD_DEPTH = 5
 BOARD_HEIGHT = 12
 DEFAULT_FALL_INTERVAL_MS = 600
+LOCK_DELAY_MS = 500
+MAX_LOCK_RESETS = 15
+SOFT_DROP_SPEEDUP = 20
+
+
+class RotationAxis(StrEnum):
+    X = "x"
+    Y = "y"
+    Z = "z"
+
+
+KICK_OFFSETS: tuple[Cell, ...] = (
+    (0, 0, 1),
+    (1, 0, 0),
+    (-1, 0, 0),
+    (0, 1, 0),
+    (0, -1, 0),
+    (0, 0, -1),
+    (1, 0, 1),
+    (-1, 0, 1),
+    (0, 1, 1),
+    (0, -1, 1),
+    (1, 1, 0),
+    (-1, 1, 0),
+    (1, -1, 0),
+    (-1, -1, 0),
+    (1, 0, -1),
+    (-1, 0, -1),
+    (0, 1, -1),
+    (0, -1, -1),
+    (1, 1, 1),
+    (-1, 1, 1),
+    (1, -1, 1),
+    (-1, -1, 1),
+    (1, 1, -1),
+    (-1, 1, -1),
+    (1, -1, -1),
+    (-1, -1, -1),
+)
 
 
 class EndReason(StrEnum):
@@ -21,11 +61,14 @@ class ActiveTetracube:
     """The 落块 currently being controlled.
 
     ``anchor`` is the minimum (x, y, z) cell of its current placement.
+    ``pivot`` is the lattice vertex rotations turn around; it moves with the
+    tetracube but stays fixed while it rotates.
     """
 
     kind: TetracubeKind
     anchor: Cell
     cells: frozenset[Cell]
+    pivot: Cell
 
 
 @dataclass(frozen=True)
@@ -41,6 +84,9 @@ class GameSnapshot:
     board_height: int
     active_tetracube: ActiveTetracube | None
     locked_cubes: frozenset[LockedCube]
+    next_kind: TetracubeKind | None
+    held_kind: TetracubeKind | None
+    hold_used: bool
     game_over: bool
     end_reason: EndReason | None
 
@@ -61,6 +107,54 @@ def _spawn_cells(kind: TetracubeKind) -> tuple[Cell, frozenset[Cell]]:
     return anchor, placed
 
 
+def _rotation_pivot(cells: frozenset[Cell]) -> Cell:
+    xs = [x for x, _, _ in cells]
+    ys = [y for _, y, _ in cells]
+    zs = [z for _, _, z in cells]
+    return (
+        (min(xs) + max(xs)) // 2,
+        (min(ys) + max(ys)) // 2,
+        (min(zs) + max(zs)) // 2,
+    )
+
+
+def _anchor(cells: frozenset[Cell]) -> Cell:
+    return (
+        min(x for x, _, _ in cells),
+        min(y for _, y, _ in cells),
+        min(z for _, _, z in cells),
+    )
+
+
+def _rotate_cells(
+    cells: frozenset[Cell],
+    pivot: Cell,
+    axis: RotationAxis,
+    direction: int,
+) -> frozenset[Cell]:
+    px, py, pz = pivot
+    rotated: list[Cell] = []
+    for x, y, z in cells:
+        rx, ry, rz = x - px, y - py, z - pz
+        if axis == RotationAxis.X:
+            if direction == 1:
+                ry, rz = -rz, ry
+            else:
+                ry, rz = rz, -ry
+        elif axis == RotationAxis.Y:
+            if direction == 1:
+                rx, rz = rz, -rx
+            else:
+                rx, rz = -rz, rx
+        else:
+            if direction == 1:
+                rx, ry = -ry, rx
+            else:
+                rx, ry = ry, -rx
+        rotated.append((rx + px, ry + py, rz + pz))
+    return frozenset(rotated)
+
+
 class GameSession:
     """Ursina-independent rules for one game."""
 
@@ -69,16 +163,28 @@ class GameSession:
         *,
         tetracube_source: TetracubeSource | None = None,
         fall_interval_ms: int = DEFAULT_FALL_INTERVAL_MS,
+        kick_offsets: Sequence[Cell] | None = None,
     ) -> None:
         if fall_interval_ms <= 0:
             raise ValueError("fall_interval_ms must be positive")
-        self._tetracube_source = tetracube_source or CyclingTetracubeSource()
+        self._tetracube_source = tetracube_source or BagTetracubeSource()
         self._fall_interval_ms = fall_interval_ms
+        self._kick_offsets: tuple[Cell, ...] = tuple(
+            KICK_OFFSETS if kick_offsets is None else kick_offsets
+        )
         self._locked: dict[Cell, TetracubeKind] = {}
         self._active: ActiveTetracube | None = None
+        self._next_kind: TetracubeKind | None = (
+            self._tetracube_source.next_kind()
+        )
+        self._held_kind: TetracubeKind | None = None
+        self._hold_used = False
         self._game_over = False
         self._end_reason: EndReason | None = None
-        self._fall_elapsed_ms = 0
+        self._fall_elapsed_ms = 0.0
+        self._lock_elapsed_ms = 0.0
+        self._lock_resets = 0
+        self._soft_drop = False
         self._spawn_next_tetracube()
 
     def snapshot(self) -> GameSnapshot:
@@ -91,6 +197,9 @@ class GameSession:
                 LockedCube(cell=cell, kind=kind)
                 for cell, kind in self._locked.items()
             ),
+            next_kind=self._next_kind,
+            held_kind=self._held_kind,
+            hold_used=self._hold_used,
             game_over=self._game_over,
             end_reason=self._end_reason,
         )
@@ -101,13 +210,38 @@ class GameSession:
             raise ValueError("elapsed_ms must not be negative")
         if self._game_over:
             return
-        self._fall_elapsed_ms += elapsed_ms
-        while self._fall_elapsed_ms >= self._fall_interval_ms:
-            self._fall_elapsed_ms -= self._fall_interval_ms
-            if not self._try_shift(0, 0, -1):
-                self._lock_active()
-                if self._game_over:
-                    break
+        remaining = float(elapsed_ms)
+        while (
+            remaining > 0.0
+            and not self._game_over
+            and self._active is not None
+        ):
+            if self._is_grounded():
+                time_to_lock = LOCK_DELAY_MS - self._lock_elapsed_ms
+                if time_to_lock <= 1e-9:
+                    self._lock_active()
+                    continue
+                step = min(remaining, time_to_lock)
+                self._lock_elapsed_ms += step
+                remaining -= step
+                if self._lock_elapsed_ms >= LOCK_DELAY_MS - 1e-9:
+                    self._lock_active()
+                continue
+
+            interval = self._effective_fall_interval_ms()
+            time_to_fall = interval - self._fall_elapsed_ms
+            if time_to_fall <= 1e-9:
+                self._fall_elapsed_ms = 0.0
+                self._try_shift(0, 0, -1)
+                continue
+            step = min(remaining, time_to_fall)
+            self._fall_elapsed_ms += step
+            remaining -= step
+            if self._fall_elapsed_ms >= interval - 1e-9:
+                self._fall_elapsed_ms = max(
+                    0.0, self._fall_elapsed_ms - interval
+                )
+                self._try_shift(0, 0, -1)
 
     def move(self, dx: int, dy: int) -> bool:
         """Move the active tetracube one cell along x or y.
@@ -116,7 +250,17 @@ class GameSession:
         """
         if abs(dx) + abs(dy) != 1:
             raise ValueError("move takes exactly one unit step along x or y")
-        return self._try_shift(dx, dy, 0)
+        if self._game_over or self._active is None:
+            return False
+        was_grounded = self._is_grounded()
+        if not self._try_shift(dx, dy, 0):
+            return False
+        self._after_piece_adjusted(was_grounded)
+        return True
+
+    def set_soft_drop(self, held: bool) -> None:
+        """Set whether soft drop is being held."""
+        self._soft_drop = held
 
     def hard_drop(self) -> None:
         """Drop the active tetracube to its lowest position and lock it."""
@@ -126,6 +270,87 @@ class GameSession:
             pass
         self._lock_active()
         self._fall_elapsed_ms = 0
+
+    def hold(self) -> bool:
+        """Store the active tetracube or swap it with the stored one.
+
+        Each tetracube can be held at most once. Returns whether the hold
+        was accepted.
+        """
+        if self._game_over or self._active is None or self._hold_used:
+            return False
+        current_kind = self._active.kind
+        if self._held_kind is None:
+            self._held_kind = current_kind
+            if not self._spawn_next_tetracube():
+                return False
+            self._hold_used = True
+            return True
+        stored_kind = self._held_kind
+        self._held_kind = current_kind
+        if not self._spawn_kind(stored_kind):
+            return False
+        self._hold_used = True
+        return True
+
+    def rotate(self, axis: RotationAxis, direction: int) -> bool:
+        """Rotate the active tetracube a quarter turn around a world axis.
+
+        ``direction`` is 1 or -1. When the rotation does not fit in place,
+        the configured kick offsets are tried in order. Returns whether the
+        tetracube rotated.
+        """
+        if direction not in (-1, 1):
+            raise ValueError("direction must be 1 or -1")
+        if self._game_over or self._active is None:
+            return False
+        was_grounded = self._is_grounded()
+        rotated = _rotate_cells(
+            self._active.cells,
+            self._active.pivot,
+            RotationAxis(axis),
+            direction,
+        )
+        if self._fits(rotated):
+            self._set_active_cells(rotated)
+            self._after_piece_adjusted(was_grounded)
+            return True
+        for dx, dy, dz in self._kick_offsets:
+            kicked = frozenset(
+                (x + dx, y + dy, z + dz) for x, y, z in rotated
+            )
+            if self._fits(kicked):
+                self._set_active_cells(kicked, (dx, dy, dz))
+                self._after_piece_adjusted(was_grounded)
+                return True
+        return False
+
+    def _is_grounded(self) -> bool:
+        if self._active is None:
+            return False
+        below = frozenset(
+            (x, y, z - 1) for x, y, z in self._active.cells
+        )
+        return not self._fits(below)
+
+    def _effective_fall_interval_ms(self) -> float:
+        if self._soft_drop:
+            return self._fall_interval_ms / SOFT_DROP_SPEEDUP
+        return float(self._fall_interval_ms)
+
+    def _after_piece_adjusted(self, was_grounded: bool) -> None:
+        now_grounded = self._is_grounded()
+        if not now_grounded:
+            self._lock_elapsed_ms = 0.0
+            if was_grounded and self._lock_resets < MAX_LOCK_RESETS:
+                self._lock_resets += 1
+            return
+        if was_grounded:
+            if self._lock_resets < MAX_LOCK_RESETS:
+                self._lock_resets += 1
+                self._lock_elapsed_ms = 0.0
+            return
+        self._lock_elapsed_ms = 0.0
 
     def _fits(self, cells: frozenset[Cell]) -> bool:
         for x, y, z in cells:
@@ -156,19 +381,55 @@ class GameSession:
         if not self._fits(shifted):
             return False
         anchor = self._active.anchor
+        pivot = self._active.pivot
         self._active = ActiveTetracube(
             kind=self._active.kind,
             anchor=(anchor[0] + dx, anchor[1] + dy, anchor[2] + dz),
             cells=shifted,
+            pivot=(pivot[0] + dx, pivot[1] + dy, pivot[2] + dz),
         )
         return True
 
-    def _spawn_next_tetracube(self) -> None:
-        kind = self._tetracube_source.next_kind()
+    def _set_active_cells(
+        self,
+        cells: frozenset[Cell],
+        offset: Cell = (0, 0, 0),
+    ) -> None:
+        assert self._active is not None
+        dx, dy, dz = offset
+        pivot = self._active.pivot
+        self._active = ActiveTetracube(
+            kind=self._active.kind,
+            anchor=_anchor(cells),
+            cells=cells,
+            pivot=(pivot[0] + dx, pivot[1] + dy, pivot[2] + dz),
+        )
+
+    def _spawn_next_tetracube(self) -> bool:
+        if self._next_kind is None:
+            self._next_kind = self._tetracube_source.next_kind()
+        kind = self._next_kind
+        if not self._spawn_kind(kind):
+            return False
+        self._next_kind = self._tetracube_source.next_kind()
+        return True
+
+    def _spawn_kind(self, kind: TetracubeKind) -> bool:
         anchor, cells = _spawn_cells(kind)
         if cells & self._locked.keys():
             self._active = None
+            self._next_kind = None
             self._game_over = True
             self._end_reason = EndReason.TOP_OUT
-            return
-        self._active = ActiveTetracube(kind=kind, anchor=anchor, cells=cells)
+            return False
+        self._active = ActiveTetracube(
+            kind=kind,
+            anchor=anchor,
+            cells=cells,
+            pivot=_rotation_pivot(cells),
+        )
+        self._fall_elapsed_ms = 0.0
+        self._lock_elapsed_ms = 0.0
+        self._lock_resets = 0
+        self._hold_used = False
+        return True
