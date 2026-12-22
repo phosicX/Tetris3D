@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final, TypeAlias
+from typing import Final, TypeAlias, TypeVar
 
 from tetris3d.camera import (
     DEFAULT_SENSITIVITY,
@@ -25,6 +25,8 @@ SAVE_VERSION: Final[int] = 1
 TOP_SCORES_PER_COMBINATION: Final[int] = 5
 SAVE_DIRECTORY_NAME: Final[str] = "Tetris3D"
 SAVE_FILENAME: Final[str] = "save.json"
+MIN_MASTER_VOLUME: Final[float] = 0.0
+MAX_MASTER_VOLUME: Final[float] = 1.0
 DEFAULT_MASTER_VOLUME: Final[float] = 0.8
 
 # Settings are stored now so later settings screens can build on them. Their
@@ -68,6 +70,38 @@ DEFAULT_KEY_BINDINGS: Final[Mapping[str, str]] = MappingProxyType(
     }
 )
 
+_NAMED_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "space",
+        "escape",
+        "enter",
+        "tab",
+        "backspace",
+        "delete",
+        "insert",
+        "home",
+        "end",
+        "page up",
+        "page down",
+        "left arrow",
+        "right arrow",
+        "up arrow",
+        "down arrow",
+        "left shift",
+        "right shift",
+        "left control",
+        "right control",
+        "left alt",
+        "right alt",
+        "caps lock",
+        "num lock",
+        "scroll lock",
+        "print screen",
+        "pause",
+    }
+    | {f"f{index}" for index in range(1, 13)}
+)
+
 _SCORE_ENTRY_KEYS: Final[frozenset[str]] = frozenset(
     {"score", "cleared_layers", "survival_time_ms", "date"}
 )
@@ -90,6 +124,7 @@ _SETTING_KEYS: Final[frozenset[str]] = frozenset(DEFAULT_SETTINGS)
 _KEY_BINDING_ACTIONS: Final[frozenset[str]] = frozenset(DEFAULT_KEY_BINDINGS)
 
 Clock: TypeAlias = Callable[[], datetime]
+T = TypeVar("T")
 
 
 class SaveError(Exception):
@@ -113,12 +148,18 @@ class UnsupportedSaveVersionError(SaveValidationError):
 class KeyBindingConflictError(SaveValidationError):
     """Two actions were assigned the same key."""
 
-    def __init__(self, action: str, other_action: str, key: str) -> None:
-        self.action = action
-        self.other_action = other_action
+    def __init__(
+        self,
+        key: str,
+        first_action: str,
+        second_action: str,
+    ) -> None:
         self.key = key
+        self.first_action = first_action
+        self.second_action = second_action
         super().__init__(
-            f"键位冲突：{action} 与 {other_action} 不能同时绑定到 {key}。"
+            f"键位冲突：{first_action} 与 {second_action} "
+            f"不能同时绑定到 {key}。"
         )
 
 
@@ -225,13 +266,23 @@ def _default_stats() -> Stats:
     )
 
 
+def _default_settings() -> dict[str, object]:
+    return dict(DEFAULT_SETTINGS)
+
+
+def _default_key_bindings() -> dict[str, str]:
+    return dict(DEFAULT_KEY_BINDINGS)
+
+
+def _default_leaderboards() -> dict[str, tuple[ScoreEntry, ...]]:
+    return {combination: () for combination in ALL_COMBINATION_IDS}
+
+
 def _default_data() -> _SaveData:
     return _SaveData(
-        settings=dict(DEFAULT_SETTINGS),
-        key_bindings=dict(DEFAULT_KEY_BINDINGS),
-        leaderboards={
-            combination: () for combination in ALL_COMBINATION_IDS
-        },
+        settings=_default_settings(),
+        key_bindings=_default_key_bindings(),
+        leaderboards=_default_leaderboards(),
         stats=_default_stats(),
     )
 
@@ -295,8 +346,11 @@ def _parse_settings(value: object) -> dict[str, object]:
             f"{MIN_SENSITIVITY} 到 {MAX_SENSITIVITY} 之间。"
         )
     volume = _require_number(raw["master_volume"], "设置 master_volume")
-    if not 0.0 <= volume <= 1.0:
-        raise SaveValidationError("设置 master_volume 必须在 0 到 1 之间。")
+    if not MIN_MASTER_VOLUME <= volume <= MAX_MASTER_VOLUME:
+        raise SaveValidationError(
+            f"设置 master_volume 必须在 {MIN_MASTER_VOLUME:g} 到 "
+            f"{MAX_MASTER_VOLUME:g} 之间。"
+        )
     return {
         "ghost_piece": _require_bool(raw["ghost_piece"], "设置 ghost_piece"),
         "next_preview": _require_bool(
@@ -320,9 +374,22 @@ def _parse_key_bindings(value: object) -> dict[str, str]:
         key = raw[action]
         if not isinstance(key, str) or not key.strip():
             raise SaveValidationError(f"键位 {action} 必须是非空字符串。")
-        parsed[action] = key.strip().lower()
+        normalized = key.strip().lower()
+        if not _is_valid_key_name(normalized):
+            raise SaveValidationError(
+                f"键位 {action} 不是有效按键：{key!r}。"
+            )
+        if normalized == "escape" and action != "pause":
+            raise SaveValidationError("键位 escape 只能绑定到 pause。")
+        parsed[action] = normalized
     _require_unique_key_bindings(parsed)
     return parsed
+
+
+def _is_valid_key_name(key: str) -> bool:
+    if len(key) == 1:
+        return key.isascii() and key.isprintable()
+    return key in _NAMED_KEYS
 
 
 def _require_unique_key_bindings(bindings: Mapping[str, str]) -> None:
@@ -331,7 +398,7 @@ def _require_unique_key_bindings(bindings: Mapping[str, str]) -> None:
         key = bindings[action]
         owner = owners.get(key)
         if owner is not None:
-            raise KeyBindingConflictError(owner, action, key)
+            raise KeyBindingConflictError(key, owner, action)
         owners[key] = action
 
 
@@ -446,6 +513,49 @@ def _parse_payload(payload: object) -> _SaveData:
     )
 
 
+def _parse_or_default(
+    value: object,
+    parser: Callable[[object], T],
+    default: Callable[[], T],
+) -> T:
+    try:
+        return parser(value)
+    except SaveValidationError:
+        return default()
+
+
+def _parse_payload_with_fallbacks(payload: object) -> _SaveData:
+    """Parse each save section independently, defaulting only bad sections.
+
+    Used while loading a save. Explicit imports stay strict and reject the
+    whole payload through ``_parse_payload``.
+    """
+    raw = _require_mapping(payload, "存档")
+    version = raw.get("version")
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise SaveValidationError("存档缺少有效的版本号。")
+    if version != SAVE_VERSION:
+        raise UnsupportedSaveVersionError(version)
+    return _SaveData(
+        settings=_parse_or_default(
+            raw.get("settings"), _parse_settings, _default_settings
+        ),
+        key_bindings=_parse_or_default(
+            raw.get("key_bindings"),
+            _parse_key_bindings,
+            _default_key_bindings,
+        ),
+        leaderboards=_parse_or_default(
+            raw.get("leaderboards"),
+            _parse_leaderboards,
+            _default_leaderboards,
+        ),
+        stats=_parse_or_default(
+            raw.get("stats"), _parse_stats, _default_stats
+        ),
+    )
+
+
 def _parse_save_text(text: str) -> _SaveData:
     try:
         payload = json.loads(text)
@@ -554,7 +664,17 @@ class SaveStore:
             self._data = _default_data()
             return
         try:
-            self._data = _parse_save_text(text)
+            payload = json.loads(text)
+        except json.JSONDecodeError as exc:
+            _LOGGER.warning(
+                "存档 %s 不是有效的 JSON，使用默认存档：%s",
+                self._path,
+                exc,
+            )
+            self._data = _default_data()
+            return
+        try:
+            self._data = _parse_payload_with_fallbacks(payload)
         except SaveValidationError as exc:
             _LOGGER.warning("存档 %s 无效，使用默认存档：%s", self._path, exc)
             self._data = _default_data()

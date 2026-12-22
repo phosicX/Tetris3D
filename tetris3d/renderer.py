@@ -60,6 +60,9 @@ from tetris3d.rules.modes import (
 from tetris3d.rules.save import (
     ALL_COMBINATIONS,
     DEFAULT_KEY_BINDINGS,
+    DEFAULT_MASTER_VOLUME,
+    MAX_MASTER_VOLUME,
+    MIN_MASTER_VOLUME,
     GameRecord,
     KeyBindingConflictError,
     SaveError,
@@ -299,6 +302,10 @@ def _display_key(key: str) -> str:
     return key.upper() if len(key) == 1 else key
 
 
+def _action_label(action: str) -> str:
+    return ACTION_LABELS.get(action, action)
+
+
 def _is_key_release(key: str) -> bool:
     # "page up" is itself a key name; only an appended " up" marks release.
     return key.endswith(" up") and key != "page up"
@@ -509,6 +516,7 @@ class GameController(Entity):
         session: GameSession | None = None,
         *,
         difficulty_curves: Mapping[Difficulty, FallSpeedCurve] | None = None,
+        mouse_sensitivity: float | None = None,
         save_store: SaveStore | None = None,
     ) -> None:
         _configure_fonts()
@@ -566,6 +574,8 @@ class GameController(Entity):
         self._set_view(_View.MAIN_MENU)
         self._refresh_setup_controls()
         self._apply_runtime_settings()
+        if mouse_sensitivity is not None:
+            self._camera_rig.sensitivity = mouse_sensitivity
 
     def update(self) -> None:
         if not held_keys[self._key_bindings["hard_drop"]]:
@@ -588,13 +598,7 @@ class GameController(Entity):
         return self._view in _IN_GAME_VIEWS
 
     def _stored_sensitivity(self) -> float:
-        value = self._save_store.settings.get(
-            "mouse_sensitivity", DEFAULT_SENSITIVITY
-        )
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return DEFAULT_SENSITIVITY
+        return float(self._save_store.settings["mouse_sensitivity"])
 
     @staticmethod
     def _held_direction(positive: str, negative: str) -> float:
@@ -664,8 +668,6 @@ class GameController(Entity):
                 self._open_setup_screen()
             elif key == "l":
                 self._open_leaderboard()
-            elif key == "s":
-                self._open_main_settings()
             elif key == "i":
                 self._import_save_from_dialog()
             elif key == "o":
@@ -864,7 +866,7 @@ class GameController(Entity):
         Text(
             text=(
                 "回车或点击“开始游戏”开始 · L 排行榜 · "
-                "S 设置 · I 导入存档 · O 导出存档"
+                "I 导入存档 · O 导出存档"
             ),
             parent=self._main_menu_panel,
             origin=(0, 0),
@@ -1186,7 +1188,7 @@ class GameController(Entity):
             label_left = -0.84 if column == 0 else -0.02
             button_x = -0.17 if column == 0 else 0.66
             Text(
-                text=ACTION_LABELS.get(action, action),
+                text=_action_label(action),
                 parent=self._settings_controls_page,
                 origin=(-0.5, 0.5),
                 position=(label_left, y_position + 0.013),
@@ -1223,7 +1225,12 @@ class GameController(Entity):
         bindings = self._key_bindings
 
         def key(action: str) -> str:
-            return _display_key(bindings.get(action, DEFAULT_KEY_BINDINGS[action]))
+            return _display_key(bindings[action])
+
+        pause_display = key("pause")
+        pause_help = (
+            "Esc" if pause_display == "Esc" else f"{pause_display}/Esc"
+        )
 
         return (
             f"移动：{key('move_left')}/{key('move_right')} 左右，"
@@ -1232,7 +1239,7 @@ class GameController(Entity):
             f"{key('rotate_x_negative')}/{key('rotate_x_positive')}、"
             f"{key('rotate_y_negative')}/{key('rotate_y_positive')}\n"
             f"{key('soft_drop')} 软降    {key('hard_drop')} 硬降    "
-            f"{key('hold')} 暂存    {key('pause')}/Esc 暂停\n"
+            f"{key('hold')} 暂存    {pause_help} 暂停\n"
             f"视角：{key('orbit_left')}/{key('orbit_right')} 环绕，"
             f"{key('pitch_up')}/{key('pitch_down')} 俯仰    "
             f"{key('zoom_in')}/{key('zoom_out')} 缩放"
@@ -1242,7 +1249,7 @@ class GameController(Entity):
         self._rebinding_action = None
         self._settings_page = page
         self._set_settings_message(
-            "点击键位按钮，然后按下新按键；Esc 取消。"
+            "点击键位按钮，然后按下新按键；Esc 取消（“暂停”除外）。"
             if page is _SettingsPage.CONTROLS
             else "更改会立即生效并保存。",
             MUTED_TEXT_COLOR,
@@ -1269,11 +1276,11 @@ class GameController(Entity):
         self._update_setting("mouse_sensitivity", adjusted)
 
     def _adjust_volume(self, delta: float) -> None:
-        current = float(
-            self._save_store.settings.get("master_volume", 0.8)
-        )
+        current = float(self._save_store.settings["master_volume"])
         adjusted = round(current + delta, 2)
-        adjusted = max(0.0, min(1.0, adjusted))
+        adjusted = max(
+            MIN_MASTER_VOLUME, min(MAX_MASTER_VOLUME, adjusted)
+        )
         if adjusted == current:
             self._set_settings_message(
                 "已达到主音量范围边界。", MUTED_TEXT_COLOR
@@ -1311,8 +1318,13 @@ class GameController(Entity):
         controls_help = self._controls_help_text()
         self._hud_controls_text.text = controls_help
         self._main_menu_controls_text.text = controls_help
+        pause_key = self._key_bindings["pause"]
         self._pause_hint_text.text = (
-            f"按 {_display_key(self._key_bindings['pause'])} 或 Esc 继续游戏"
+            "按 Esc 继续游戏"
+            if pause_key == "escape"
+            else (
+                f"按 {_display_key(pause_key)} 或 Esc 继续游戏"
+            )
         )
         self._apply_camera()
         self._refresh_view()
@@ -1327,7 +1339,7 @@ class GameController(Entity):
 
         sensitivity = self._stored_sensitivity()
         self._setting_value_texts["mouse_sensitivity"].text = f"{sensitivity:g}"
-        volume = float(settings.get("master_volume", 0.8))
+        volume = float(settings["master_volume"])
         self._setting_value_texts["master_volume"].text = (
             f"{round(volume * 100)}%"
         )
@@ -1350,11 +1362,7 @@ class GameController(Entity):
                 button.text = "按下按键…"
                 button.color = BUTTON_ACTIVE_COLOR
             else:
-                button.text = _display_key(
-                    self._key_bindings.get(
-                        action, DEFAULT_KEY_BINDINGS[action]
-                    )
-                )
+                button.text = _display_key(self._key_bindings[action])
                 button.color = BUTTON_COLOR
         self._settings_back_button.text = (
             "返回主菜单"
@@ -1370,9 +1378,13 @@ class GameController(Entity):
             return
         self._rebinding_action = action
         self._hard_drop_held = False
+        cancel_hint = (
+            "点击当前按钮取消"
+            if action == "pause"
+            else "Esc 取消"
+        )
         self._set_settings_message(
-            f"请按下「{ACTION_LABELS.get(action, action)}」的新按键"
-            "（Esc 取消）。",
+            f"请按下「{_action_label(action)}」的新按键（{cancel_hint}）。",
             ACCENT_COLOR,
         )
         self._refresh_settings_controls()
@@ -1404,19 +1416,21 @@ class GameController(Entity):
         normalized = key.strip().lower()
         if not normalized:
             return True
-        if normalized == "escape":
+        if normalized == "escape" and action != "pause":
             self._cancel_rebinding("已取消重绑定。")
             return True
         try:
             self._save_store.update_key_bindings({action: normalized})
         except KeyBindingConflictError as exc:
             other_action = (
-                exc.other_action if exc.action == action else exc.action
+                exc.second_action
+                if exc.first_action == action
+                else exc.first_action
             )
             self._set_settings_message(
                 f"按键冲突：「{_display_key(normalized)}」已被"
-                f"「{ACTION_LABELS.get(other_action, other_action)}」使用，"
-                f"未修改「{ACTION_LABELS.get(action, action)}」。",
+                f"「{_action_label(other_action)}」使用，"
+                f"未修改「{_action_label(action)}」。",
                 WARNING_COLOR,
             )
             return True
@@ -1430,7 +1444,7 @@ class GameController(Entity):
         self._hard_drop_held = False
         self._apply_runtime_settings()
         self._set_settings_message(
-            f"已绑定「{ACTION_LABELS.get(action, action)}」为 "
+            f"已绑定「{_action_label(action)}」为 "
             f"{_display_key(normalized)}。",
             ACCENT_COLOR,
         )
@@ -2124,16 +2138,15 @@ class GameController(Entity):
 
     def _play_sound(self, event: GameEvent) -> None:
         settings = self._save_store.settings
-        if not bool(settings.get("sound_enabled", True)):
+        if not bool(settings["sound_enabled"]):
             return
         clip_path = self._sound_files.get(event.kind)
         if clip_path is None or self._audio_unavailable:
             return
-        try:
-            master_volume = float(settings.get("master_volume", 0.8))
-        except (TypeError, ValueError):
-            master_volume = 0.8
-        volume = max(0.0, min(1.0, master_volume))
+        master_volume = float(settings["master_volume"])
+        volume = max(
+            MIN_MASTER_VOLUME, min(MAX_MASTER_VOLUME, master_volume)
+        )
         if volume <= 0.0:
             return
         pitch = 1.0

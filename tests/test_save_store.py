@@ -368,6 +368,8 @@ def test_invalid_settings_are_rejected_without_touching_the_save(
         {"pause": ""},
         {"pause": "   "},
         {"pause": 5},
+        {"pause": "not-a-key"},
+        {"move_left": "escape"},
     ],
 )
 def test_invalid_key_bindings_are_rejected_without_touching_the_save(
@@ -398,18 +400,19 @@ def test_conflicting_key_bindings_are_rejected_without_touching_the_save(
     assert store.key_bindings == before_bindings
     assert path.read_bytes() == before
     assert raised.value.key == "j"
-    assert {raised.value.action, raised.value.other_action} == {
+    assert {raised.value.first_action, raised.value.second_action} == {
         "move_left",
         "move_right",
     }
     assert "冲突" in str(raised.value)
 
 
-def test_conflicting_key_bindings_in_a_save_file_fall_back_to_defaults(
+def test_conflicting_key_bindings_in_a_save_file_fall_back_without_losing_other_data(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "save.json"
     store = SaveStore(path)
+    store.record_game(record(100))
     store.update_settings({"show_timer": False})
     payload = json.loads(path.read_text(encoding="utf-8"))
     payload["key_bindings"]["move_right"] = payload["key_bindings"]["move_left"]
@@ -417,8 +420,29 @@ def test_conflicting_key_bindings_in_a_save_file_fall_back_to_defaults(
 
     loaded = SaveStore(path)
 
-    assert loaded.settings == dict(DEFAULT_SETTINGS)
+    assert loaded.settings["show_timer"] is False
     assert loaded.key_bindings == dict(DEFAULT_KEY_BINDINGS)
+    assert loaded.stats.total_games == 1
+    assert loaded.leaderboard(GameMode.ENDLESS, Difficulty.NORMAL)[0].score == 100
+
+
+def test_invalid_key_name_in_a_save_file_falls_back_without_losing_other_data(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "save.json"
+    store = SaveStore(path)
+    store.record_game(record(100))
+    store.update_settings({"show_timer": False})
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["key_bindings"]["pause"] = "not-a-key"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    loaded = SaveStore(path)
+
+    assert loaded.settings["show_timer"] is False
+    assert loaded.key_bindings == dict(DEFAULT_KEY_BINDINGS)
+    assert loaded.stats.total_games == 1
+    assert loaded.leaderboard(GameMode.ENDLESS, Difficulty.NORMAL)[0].score == 100
 
 
 @pytest.mark.parametrize(
@@ -432,13 +456,15 @@ def test_conflicting_key_bindings_in_a_save_file_fall_back_to_defaults(
         ("ghost_piece", 1),
     ],
 )
-def test_invalid_settings_in_a_save_file_fall_back_to_defaults(
+def test_invalid_settings_in_a_save_file_fall_back_without_losing_other_data(
     tmp_path: Path,
     setting: str,
     invalid_value: object,
 ) -> None:
     path = tmp_path / "save.json"
     store = SaveStore(path)
+    store.record_game(record(100))
+    store.update_key_bindings({"move_left": "j"})
     store.update_settings({"show_timer": False})
     payload = json.loads(path.read_text(encoding="utf-8"))
     payload["settings"][setting] = invalid_value
@@ -447,7 +473,12 @@ def test_invalid_settings_in_a_save_file_fall_back_to_defaults(
     loaded = SaveStore(path)
 
     assert loaded.settings == dict(DEFAULT_SETTINGS)
-    assert loaded.key_bindings == dict(DEFAULT_KEY_BINDINGS)
+    assert loaded.key_bindings == {
+        **DEFAULT_KEY_BINDINGS,
+        "move_left": "j",
+    }
+    assert loaded.stats.total_games == 1
+    assert loaded.leaderboard(GameMode.ENDLESS, Difficulty.NORMAL)[0].score == 100
 
 
 def test_every_action_can_be_rebound_and_persists(tmp_path: Path) -> None:
