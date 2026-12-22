@@ -193,6 +193,29 @@ def test_consecutive_clearing_locks_build_combo_and_a_non_clearing_lock_breaks_i
     assert interrupted.score == 450
 
 
+def test_snapshot_keeps_highest_combo_after_the_combo_is_broken() -> None:
+    session = make_combo_session()
+    assert session.snapshot().max_combo == 0
+    place_combo_setup(session)
+
+    clear_first_combo_layer(session)
+    assert session.snapshot().combo == 1
+    assert session.snapshot().max_combo == 1
+
+    clear_next_combo_layer(session)
+    assert session.snapshot().combo == 2
+    assert session.snapshot().max_combo == 2
+
+    clear_next_combo_layer(session)
+    assert session.snapshot().combo == 3
+    assert session.snapshot().max_combo == 3
+
+    settle_naturally(session)
+    snapshot = session.snapshot()
+    assert snapshot.combo == 0
+    assert snapshot.max_combo == 3
+
+
 def test_combo_bonus_uses_level_before_each_clear() -> None:
     session = make_combo_session(prefill_four_layer_clears=3)
     for _ in range(3):

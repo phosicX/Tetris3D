@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import math
 import os
+import tkinter
 from collections.abc import Callable, Mapping
+from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
+from tkinter import filedialog, messagebox
 
 from panda3d.core import NodePath, Point3, Vec3
 from ursina import (
@@ -45,6 +48,15 @@ from tetris3d.rules.modes import (
     MIN_TIME_LIMIT_SECONDS,
     TIME_LIMIT_PRESETS_SECONDS,
     parse_time_limit_seconds,
+)
+from tetris3d.rules.save import (
+    ALL_COMBOS,
+    GameRecord,
+    SaveError,
+    SaveStore,
+    ScoreEntry,
+    combo_id,
+    default_save_path,
 )
 from tetris3d.rules.shapes import SHAPES, Cell, TetracubeKind
 
@@ -142,6 +154,7 @@ class _View(StrEnum):
     PAUSED = "paused"
     PAUSE_SETTINGS = "pause_settings"
     RESULT = "result"
+    LEADERBOARD = "leaderboard"
 
 
 _IN_GAME_VIEWS = (
@@ -183,6 +196,89 @@ def _format_countdown(remaining_ms: int) -> str:
 
 def _format_elapsed(elapsed_ms: int) -> str:
     return _format_clock(max(0, elapsed_ms) // 1000)
+
+
+def _format_save_date(value: str) -> str:
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return value
+    return moment.strftime("%Y-%m-%d %H:%M")
+
+
+def _format_leaderboard_entry(rank: int, entry: ScoreEntry) -> str:
+    return (
+        f"{rank}.  {entry.score:,} 分   "
+        f"消层 {entry.cleared_layers}   "
+        f"存活 {_format_elapsed(entry.survival_time_ms)}   "
+        f"{_format_save_date(entry.date)}"
+    )
+
+
+def _dialog_root() -> tkinter.Tk:
+    root = tkinter.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    root.update()
+    return root
+
+
+def _choose_import_file(start_dir: Path) -> Path | None:
+    root = _dialog_root()
+    try:
+        selected = filedialog.askopenfilename(
+            parent=root,
+            title="选择要导入的存档",
+            initialdir=str(start_dir),
+            filetypes=(("JSON 存档", "*.json"), ("所有文件", "*.*")),
+        )
+    finally:
+        root.destroy()
+    return Path(selected) if selected else None
+
+
+def _choose_export_file(start_dir: Path, initial_name: str) -> Path | None:
+    root = _dialog_root()
+    try:
+        selected = filedialog.asksaveasfilename(
+            parent=root,
+            title="导出存档",
+            initialdir=str(start_dir),
+            initialfile=initial_name,
+            defaultextension=".json",
+            filetypes=(("JSON 存档", "*.json"), ("所有文件", "*.*")),
+            confirmoverwrite=True,
+        )
+    finally:
+        root.destroy()
+    return Path(selected) if selected else None
+
+
+def _confirm_import_overwrite(save_path: Path) -> bool:
+    root = _dialog_root()
+    try:
+        confirmed = messagebox.askyesno(
+            parent=root,
+            title="确认导入存档",
+            message=(
+                "导入将覆盖当前存档中的设置、键位、排行榜与统计。\n\n"
+                f"要从以下文件导入吗？\n{save_path}\n\n"
+                "此操作无法撤销。"
+            ),
+            icon="warning",
+            default="no",
+        )
+    finally:
+        root.destroy()
+    return bool(confirmed)
+
+
+def _show_error(title: str, message: str) -> None:
+    root = _dialog_root()
+    try:
+        messagebox.showerror(parent=root, title=title, message=message)
+    finally:
+        root.destroy()
 
 
 def _make_camera_rig(
@@ -274,10 +370,13 @@ class GameController(Entity):
         *,
         difficulty_curves: Mapping[Difficulty, FallSpeedCurve] | None = None,
         mouse_sensitivity: float = DEFAULT_SENSITIVITY,
+        save_store: SaveStore | None = None,
     ) -> None:
         _configure_fonts()
         super().__init__(parent=scene)
         self.session = session or GameSession()
+        self._save_store = save_store or SaveStore()
+        self._result_recorded = False
         self._difficulty_curves = difficulty_curves
         self._camera_rig = _make_camera_rig(mouse_sensitivity)
         snapshot = self.session.snapshot()
@@ -305,6 +404,7 @@ class GameController(Entity):
         self._build_pause_panel()
         self._build_pause_settings_panel()
         self._build_result_panel()
+        self._build_leaderboard_panel()
         self._set_view(_View.MAIN_MENU)
         self._refresh_setup_controls()
         self._refresh_view()
@@ -384,6 +484,12 @@ class GameController(Entity):
         if self._view is _View.MAIN_MENU:
             if key in ("enter", "space"):
                 self._open_setup_screen()
+            elif key == "l":
+                self._open_leaderboard()
+            elif key == "i":
+                self._import_save_from_dialog()
+            elif key == "o":
+                self._export_save_to_dialog()
             else:
                 return False
         elif self._view is _View.SETUP:
@@ -406,6 +512,11 @@ class GameController(Entity):
             if key in ("enter", "space"):
                 self._restart_current_game()
             elif key == "escape":
+                self._return_to_main_menu()
+            else:
+                return False
+        elif self._view is _View.LEADERBOARD:
+            if key in ("escape", "enter", "space"):
                 self._return_to_main_menu()
             else:
                 return False
@@ -513,7 +624,7 @@ class GameController(Entity):
             text="三维俄罗斯方块",
             parent=self._main_menu_panel,
             origin=(0, 0),
-            position=(0, 0.24),
+            position=(0, 0.30),
             scale=3.2,
             color=ACCENT_COLOR,
         )
@@ -521,24 +632,59 @@ class GameController(Entity):
             text="真三维 · 方块堆叠",
             parent=self._main_menu_panel,
             origin=(0, 0),
-            position=(0, 0.15),
+            position=(0, 0.21),
             scale=1.5,
             color=MUTED_TEXT_COLOR,
         )
         self._make_button(
             self._main_menu_panel,
             "开始游戏",
-            (0, 0.0),
-            (0.28, 0.085),
+            (0, 0.10),
+            (0.28, 0.08),
             self._open_setup_screen,
             text_size=1.25,
         )
-        Text(
-            text="按回车键或点击“开始游戏”进入模式与难度选择",
+        self._make_button(
+            self._main_menu_panel,
+            "排行榜与统计",
+            (-0.31, 0.0),
+            (0.28, 0.065),
+            self._open_leaderboard,
+            text_size=0.95,
+        )
+        self._make_button(
+            self._main_menu_panel,
+            "导入存档",
+            (0.0, 0.0),
+            (0.26, 0.065),
+            self._import_save_from_dialog,
+            text_size=0.95,
+        )
+        self._make_button(
+            self._main_menu_panel,
+            "导出存档",
+            (0.28, 0.0),
+            (0.26, 0.065),
+            self._export_save_to_dialog,
+            text_size=0.95,
+        )
+        self._save_status_text = Text(
+            text="",
             parent=self._main_menu_panel,
             origin=(0, 0),
-            position=(0, -0.13),
-            scale=0.95,
+            position=(0, -0.085),
+            scale=0.85,
+            color=ACCENT_COLOR,
+        )
+        Text(
+            text=(
+                "回车或点击“开始游戏”开始 · L 排行榜 · "
+                "I 导入存档 · O 导出存档"
+            ),
+            parent=self._main_menu_panel,
+            origin=(0, 0),
+            position=(0, -0.16),
+            scale=0.82,
             color=MUTED_TEXT_COLOR,
         )
         Text(
@@ -548,7 +694,7 @@ class GameController(Entity):
             ),
             parent=self._main_menu_panel,
             origin=(0, 0),
-            position=(0, -0.32),
+            position=(0, -0.31),
             scale=0.9,
             color=MUTED_TEXT_COLOR,
         )
@@ -812,6 +958,14 @@ class GameController(Entity):
             scale=1.15,
             color=TEXT_COLOR,
         )
+        self._result_record_text = Text(
+            text="",
+            parent=panel,
+            origin=(0, 0),
+            position=(0, -0.155),
+            scale=0.9,
+            color=ACCENT_COLOR,
+        )
         self._make_button(
             panel,
             "重新开始",
@@ -836,6 +990,109 @@ class GameController(Entity):
             scale=0.78,
             color=MUTED_TEXT_COLOR,
         )
+
+    def _build_leaderboard_panel(self) -> None:
+        panel = self._make_panel(252)
+        self._leaderboard_panel = panel
+        Text(
+            text="排行榜与统计",
+            parent=panel,
+            origin=(0, 0),
+            position=(0, 0.455),
+            scale=2.0,
+            color=ACCENT_COLOR,
+        )
+        self._leaderboard_global_text = Text(
+            text="",
+            parent=panel,
+            origin=(0, 0),
+            position=(0, 0.395),
+            scale=0.9,
+            color=TEXT_COLOR,
+        )
+        self._leaderboard_best_texts: dict[str, Text] = {}
+        self._leaderboard_entries_texts: dict[str, Text] = {}
+        column_lefts = (-0.855, 0.015)
+        row_tops = (0.335, 0.125, -0.085)
+        difficulties = (
+            Difficulty.EASY,
+            Difficulty.NORMAL,
+            Difficulty.HARD,
+        )
+        modes = (GameMode.ENDLESS, GameMode.TIMED)
+        for row, difficulty in enumerate(difficulties):
+            for column, mode in enumerate(modes):
+                key = combo_id(mode, difficulty)
+                left = column_lefts[column]
+                top = row_tops[row]
+                Entity(
+                    parent=panel,
+                    model="quad",
+                    position=(left + 0.41, top - 0.095),
+                    scale=(0.82, 0.195),
+                    color=color.rgba32(18, 32, 52, 230),
+                    z=0.45,
+                )
+                self._leaderboard_best_texts[key] = Text(
+                    text="",
+                    parent=panel,
+                    origin=(-0.5, 0.5),
+                    position=(left + 0.03, top - 0.012),
+                    scale=0.82,
+                    color=ACCENT_COLOR,
+                )
+                self._leaderboard_entries_texts[key] = Text(
+                    text="",
+                    parent=panel,
+                    origin=(-0.5, 0.5),
+                    position=(left + 0.06, top - 0.055),
+                    line_height=1.12,
+                    scale=0.7,
+                    color=TEXT_COLOR,
+                )
+        self._make_button(
+            panel,
+            "返回主菜单",
+            (0, -0.425),
+            (0.24, 0.06),
+            self._return_to_main_menu,
+            text_size=0.95,
+        )
+        Text(
+            text="按 Esc 返回主菜单",
+            parent=panel,
+            origin=(0, 0),
+            position=(0.32, -0.425),
+            scale=0.78,
+            color=MUTED_TEXT_COLOR,
+        )
+
+    def _refresh_leaderboard(self) -> None:
+        stats = self._save_store.stats
+        self._leaderboard_global_text.text = (
+            f"总场次 {stats.total_games}    "
+            f"总消层数 {stats.total_cleared_layers}    "
+            f"最长存活 {_format_elapsed(stats.longest_survival_ms)}    "
+            f"最高连击 x{stats.max_combo}"
+        )
+        for mode, difficulty in ALL_COMBOS:
+            key = combo_id(mode, difficulty)
+            best = self._save_store.best_for(mode, difficulty)
+            self._leaderboard_best_texts[key].text = (
+                f"{MODE_LABELS[mode]} · {DIFFICULTY_LABELS[difficulty]}    "
+                f"最高分 {best.high_score}    最高连击 x{best.max_combo}"
+            )
+            entries = self._save_store.leaderboard(mode, difficulty)
+            entries_text = self._leaderboard_entries_texts[key]
+            if entries:
+                entries_text.text = "\n".join(
+                    _format_leaderboard_entry(rank, entry)
+                    for rank, entry in enumerate(entries, start=1)
+                )
+                entries_text.color = TEXT_COLOR
+            else:
+                entries_text.text = "暂无记录 —— 完成一局后成绩会出现在这里。"
+                entries_text.color = MUTED_TEXT_COLOR
 
     def _build_hud(self) -> None:
         self._hud_root = Entity(parent=camera.ui)
@@ -884,6 +1141,7 @@ class GameController(Entity):
         self._pause_panel.enabled = view is _View.PAUSED
         self._pause_settings_panel.enabled = view is _View.PAUSE_SETTINGS
         self._result_panel.enabled = view is _View.RESULT
+        self._leaderboard_panel.enabled = view is _View.LEADERBOARD
         show_hud = view in _IN_GAME_VIEWS
         self._hud_root.enabled = show_hud
         self._preview_root.enabled = show_hud
@@ -895,6 +1153,58 @@ class GameController(Entity):
         self._custom_time_input.active = False
         self._set_view(_View.SETUP)
         self._refresh_setup_controls()
+
+    def _open_leaderboard(self) -> None:
+        self._refresh_leaderboard()
+        self._set_view(_View.LEADERBOARD)
+
+    def _set_save_status(self, text: str, status_color: object) -> None:
+        self._save_status_text.text = text
+        self._save_status_text.color = status_color
+
+    def _save_dialog_directory(self) -> Path:
+        directory = self._save_store.path.parent
+        return directory if directory.is_dir() else Path.home()
+
+    def _import_save_from_dialog(self) -> None:
+        source = _choose_import_file(self._save_dialog_directory())
+        if source is None:
+            return
+        if not _confirm_import_overwrite(source):
+            self._set_save_status("已取消导入存档。", MUTED_TEXT_COLOR)
+            return
+        try:
+            self._save_store.import_from(source)
+        except (SaveError, OSError) as exc:
+            self._set_save_status(
+                f"导入失败：{source.name}", WARNING_COLOR
+            )
+            print(f"Tetris3D: 导入存档失败：{exc}")
+            _show_error("导入失败", str(exc))
+            return
+        self._refresh_leaderboard()
+        self._set_save_status(
+            f"已导入存档：{source.name}", ACCENT_COLOR
+        )
+
+    def _export_save_to_dialog(self) -> None:
+        target = _choose_export_file(
+            self._save_dialog_directory(), "tetris3d-save.json"
+        )
+        if target is None:
+            return
+        try:
+            self._save_store.export_to(target)
+        except (SaveError, OSError) as exc:
+            self._set_save_status(
+                f"导出失败：{target.name}", WARNING_COLOR
+            )
+            print(f"Tetris3D: 导出存档失败：{exc}")
+            _show_error("导出失败", str(exc))
+            return
+        self._set_save_status(
+            f"已导出存档：{target.name}", ACCENT_COLOR
+        )
 
     def _select_pending_difficulty(self, difficulty: Difficulty) -> None:
         self._pending_difficulty = difficulty
@@ -1008,6 +1318,8 @@ class GameController(Entity):
             self._custom_time_input.text = str(duration_seconds)
         self._elapsed_ms = 0.0
         self._space_held = False
+        self._result_recorded = False
+        self._result_record_text.text = ""
         self._setup_error_text.enabled = False
         self._custom_time_input.active = False
         self._set_view(_View.PLAYING)
@@ -1232,7 +1544,35 @@ class GameController(Entity):
 
     def _show_result(self, snapshot: GameSnapshot) -> None:
         self._populate_result(snapshot)
+        self._result_record_text.text = ""
+        if not self._result_recorded:
+            self._result_recorded = True
+            self._record_finished_game(snapshot)
         self._set_view(_View.RESULT)
+
+    def _record_finished_game(self, snapshot: GameSnapshot) -> None:
+        try:
+            rank = self._save_store.record_game(
+                GameRecord.from_snapshot(snapshot)
+            )
+        except (SaveError, OSError) as exc:
+            print(f"Tetris3D: 保存本局成绩失败：{exc}")
+            self._result_record_text.text = (
+                "成绩保存失败：请检查存档位置是否可写。"
+            )
+            self._result_record_text.color = WARNING_COLOR
+            return
+        if rank is None:
+            self._result_record_text.text = (
+                "本局未进入该组合的排行榜前五名。"
+            )
+            self._result_record_text.color = MUTED_TEXT_COLOR
+            return
+        self._result_record_text.text = (
+            f"已记入排行榜：{MODE_LABELS[snapshot.mode]} / "
+            f"{DIFFICULTY_LABELS[snapshot.difficulty]} 第 {rank} 名"
+        )
+        self._result_record_text.color = ACCENT_COLOR
 
     def _refresh_view(self) -> None:
         snapshot = self.session.snapshot()

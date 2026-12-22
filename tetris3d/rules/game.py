@@ -114,6 +114,7 @@ class GameSnapshot:
     level: int
     combo: int
     combo_bonus: int
+    max_combo: int
     difficulty: Difficulty
     mode: GameMode
     duration_seconds: int | None
@@ -253,6 +254,7 @@ class GameSession:
         self._score = 0
         self._combo = 0
         self._combo_bonus = 0
+        self._max_combo = 0
         self._elapsed_time_ms = 0.0
         self._paused = False
         self._fall_elapsed_ms = 0.0
@@ -281,6 +283,7 @@ class GameSession:
             level=self._level,
             combo=self._combo,
             combo_bonus=self._combo_bonus,
+            max_combo=self._max_combo,
             difficulty=self._difficulty,
             mode=self._mode,
             duration_seconds=self._duration_seconds,
@@ -550,6 +553,7 @@ class GameSession:
         if cleared:
             self._score += LAYER_CLEAR_POINTS[cleared] * level_before_clear
             self._combo += 1
+            self._max_combo = max(self._max_combo, self._combo)
             if self._combo >= 2:
                 self._combo_bonus = (
                     COMBO_BONUS_STEP
