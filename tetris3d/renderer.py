@@ -103,6 +103,11 @@ MUTED_TEXT_COLOR = color.rgba32(170, 200, 230, 225)
 ACCENT_COLOR = color.rgba32(115, 205, 255, 255)
 WARNING_COLOR = color.rgba32(255, 125, 135, 255)
 PAUSE_COLOR = color.rgba32(255, 214, 110, 255)
+SETTINGS_CARD_BORDER_COLOR = color.rgba32(70, 140, 210, 110)
+SETTINGS_CARD_COLOR = color.rgba32(12, 27, 48, 252)
+SETTINGS_TAB_STRIP_COLOR = color.rgba32(16, 34, 58, 230)
+SETTINGS_DIVIDER_COLOR = color.rgba32(85, 155, 225, 70)
+SETTINGS_COLUMN_DIVIDER_COLOR = color.rgba32(85, 155, 225, 55)
 FACE_GLASS_COLOR = color.rgba(0.38, 0.72, 1.0, 0.055)
 FACE_GLASS_HIGHLIGHT_COLOR = color.rgba(0.62, 0.88, 1.0, 0.2)
 FRAME_COLOR = color.rgba32(145, 220, 255, 155)
@@ -818,6 +823,24 @@ class GameController(Entity):
         )
         return panel
 
+    def _add_ui_quad(
+        self,
+        parent: Entity,
+        *,
+        position: tuple[float, float],
+        scale: tuple[float, float],
+        quad_color: object,
+        z: float,
+    ) -> Entity:
+        return Entity(
+            parent=parent,
+            model="quad",
+            position=position,
+            scale=scale,
+            color=quad_color,
+            z=z,
+        )
+
     def _build_main_menu(self) -> None:
         self._main_menu_panel = self._make_panel(248)
         Text(
@@ -1104,20 +1127,18 @@ class GameController(Entity):
         self._settings_panel = panel
         card_width = 1.26
         card_height = 0.88
-        Entity(
-            parent=panel,
-            model="quad",
+        self._add_ui_quad(
+            panel,
             position=(0, 0),
             scale=(card_width + 0.02, card_height + 0.02),
-            color=color.rgba32(70, 140, 210, 110),
+            quad_color=SETTINGS_CARD_BORDER_COLOR,
             z=0.48,
         )
-        Entity(
-            parent=panel,
-            model="quad",
+        self._add_ui_quad(
+            panel,
             position=(0, 0),
             scale=(card_width, card_height),
-            color=color.rgba32(12, 27, 48, 252),
+            quad_color=SETTINGS_CARD_COLOR,
             z=0.47,
         )
         Text(
@@ -1128,12 +1149,11 @@ class GameController(Entity):
             scale=1.8,
             color=ACCENT_COLOR,
         )
-        Entity(
-            parent=panel,
-            model="quad",
+        self._add_ui_quad(
+            panel,
             position=(0, 0.315),
             scale=(0.62, 0.062),
-            color=color.rgba32(16, 34, 58, 230),
+            quad_color=SETTINGS_TAB_STRIP_COLOR,
             z=0.45,
         )
         for page, label, x_position in (
@@ -1148,26 +1168,45 @@ class GameController(Entity):
                 lambda selected=page: self._select_settings_page(selected),
                 text_size=0.85,
             )
-        Entity(
-            parent=panel,
-            model="quad",
+        self._add_ui_quad(
+            panel,
             position=(0, 0.275),
             scale=(1.10, 0.0025),
-            color=color.rgba32(85, 155, 225, 70),
+            quad_color=SETTINGS_DIVIDER_COLOR,
             z=0.45,
         )
         self._settings_general_page = Entity(parent=panel)
         self._settings_controls_page = Entity(parent=panel)
+        self._build_settings_general_page()
+        self._build_settings_controls_page()
+
+        self._settings_status_text = Text(
+            text="",
+            parent=panel,
+            origin=(0, 0),
+            position=(0, -0.335),
+            scale=0.82,
+            color=MUTED_TEXT_COLOR,
+        )
+        self._settings_back_button = self._make_button(
+            panel,
+            "返回",
+            (0, -0.395),
+            (0.24, 0.052),
+            self._back_from_settings,
+            text_size=0.95,
+        )
+
+    def _build_settings_general_page(self) -> None:
         content_left = -0.55
         content_right = 0.55
 
         def add_group_header(text: str, y: float) -> None:
-            Entity(
-                parent=self._settings_general_page,
-                model="quad",
+            self._add_ui_quad(
+                self._settings_general_page,
                 position=(content_left + 0.004, y),
                 scale=(0.008, 0.026),
-                color=ACCENT_COLOR,
+                quad_color=ACCENT_COLOR,
                 z=0.44,
             )
             Text(
@@ -1290,6 +1329,7 @@ class GameController(Entity):
         next_group_header("全屏")
         add_toggle("fullscreen", "全屏显示", next_row())
 
+    def _build_settings_controls_page(self) -> None:
         for index, action in enumerate(DEFAULT_KEY_BINDINGS):
             column = index // 10
             row = index % 10
@@ -1312,30 +1352,12 @@ class GameController(Entity):
                 lambda selected=action: self._begin_rebinding(selected),
                 text_size=0.70,
             )
-        Entity(
-            parent=self._settings_controls_page,
-            model="quad",
+        self._add_ui_quad(
+            self._settings_controls_page,
             position=(0, 0.010),
             scale=(0.0025, 0.47),
-            color=color.rgba32(85, 155, 225, 55),
+            quad_color=SETTINGS_COLUMN_DIVIDER_COLOR,
             z=0.45,
-        )
-
-        self._settings_status_text = Text(
-            text="",
-            parent=panel,
-            origin=(0, 0),
-            position=(0, -0.335),
-            scale=0.82,
-            color=MUTED_TEXT_COLOR,
-        )
-        self._settings_back_button = self._make_button(
-            panel,
-            "返回",
-            (0, -0.395),
-            (0.24, 0.052),
-            self._back_from_settings,
-            text_size=0.95,
         )
 
     def _controls_help_text(self) -> str:
