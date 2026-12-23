@@ -300,6 +300,7 @@ def test_settings_and_key_bindings_round_trip_through_one_json_file(
             "sound_enabled": False,
             "master_volume": 0.25,
             "fullscreen": True,
+            "horizontal_view_direction": "drag_scene",
         }
     )
     store.update_key_bindings({"pause": "escape", "move_left": "j"})
@@ -318,6 +319,7 @@ def test_settings_and_key_bindings_round_trip_through_one_json_file(
         "sound_enabled": False,
         "master_volume": 0.25,
         "fullscreen": True,
+        "horizontal_view_direction": "drag_scene",
     }
     assert loaded.key_bindings == {
         **DEFAULT_KEY_BINDINGS,
@@ -344,6 +346,9 @@ def test_settings_and_key_bindings_round_trip_through_one_json_file(
         {"mouse_sensitivity": float("nan")},
         {"master_volume": -0.1},
         {"master_volume": 1.5},
+        {"horizontal_view_direction": "sideways"},
+        {"horizontal_view_direction": None},
+        {"horizontal_view_direction": 1},
     ],
 )
 def test_invalid_settings_are_rejected_without_touching_the_save(
@@ -454,6 +459,8 @@ def test_invalid_key_name_in_a_save_file_falls_back_without_losing_other_data(
         ("master_volume", 1.5),
         ("show_timer", "yes"),
         ("ghost_piece", 1),
+        ("horizontal_view_direction", "sideways"),
+        ("horizontal_view_direction", None),
     ],
 )
 def test_invalid_settings_in_a_save_file_fall_back_without_losing_other_data(
@@ -468,6 +475,82 @@ def test_invalid_settings_in_a_save_file_fall_back_without_losing_other_data(
     store.update_settings({"show_timer": False})
     payload = json.loads(path.read_text(encoding="utf-8"))
     payload["settings"][setting] = invalid_value
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    loaded = SaveStore(path)
+
+    assert loaded.settings == dict(DEFAULT_SETTINGS)
+    assert loaded.key_bindings == {
+        **DEFAULT_KEY_BINDINGS,
+        "move_left": "j",
+    }
+    assert loaded.stats.total_games == 1
+    assert loaded.leaderboard(GameMode.ENDLESS, Difficulty.NORMAL)[0].score == 100
+
+
+def test_old_save_without_horizontal_view_direction_defaults_to_follow_mouse(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "save.json"
+    store = _populated_store(path)
+    saved_stats = store.stats
+    saved_board = store.leaderboard(GameMode.TIMED, Difficulty.HARD)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    del payload["settings"]["horizontal_view_direction"]
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    loaded = SaveStore(path)
+
+    assert loaded.settings == {
+        **dict(DEFAULT_SETTINGS),
+        "show_timer": False,
+        "mouse_sensitivity": 1.5,
+        "horizontal_view_direction": "follow_mouse",
+    }
+    assert loaded.key_bindings == {
+        **DEFAULT_KEY_BINDINGS,
+        "pause": "escape",
+    }
+    assert loaded.stats == saved_stats
+    assert loaded.leaderboard(GameMode.TIMED, Difficulty.HARD) == saved_board
+
+
+def test_old_export_without_horizontal_view_direction_imports_with_default(
+    tmp_path: Path,
+) -> None:
+    source = _populated_store(tmp_path / "source" / "save.json")
+    exported = tmp_path / "old-export.json"
+    source.export_to(exported)
+    saved_settings = source.settings
+    saved_bindings = source.key_bindings
+    saved_board = source.leaderboard(GameMode.TIMED, Difficulty.HARD)
+    saved_stats = source.stats
+    payload = json.loads(exported.read_text(encoding="utf-8"))
+    del payload["settings"]["horizontal_view_direction"]
+    exported.write_text(json.dumps(payload), encoding="utf-8")
+
+    target = SaveStore(tmp_path / "target" / "save.json")
+    target.import_from(exported)
+
+    assert target.settings == {
+        **saved_settings,
+        "horizontal_view_direction": "follow_mouse",
+    }
+    assert target.key_bindings == saved_bindings
+    assert target.leaderboard(GameMode.TIMED, Difficulty.HARD) == saved_board
+    assert target.stats == saved_stats
+
+
+def test_unknown_setting_in_a_save_file_falls_back_without_losing_other_data(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "save.json"
+    store = SaveStore(path)
+    store.record_game(record(100))
+    store.update_key_bindings({"move_left": "j"})
+    store.update_settings({"show_timer": False})
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["settings"]["unknown_setting"] = True
     path.write_text(json.dumps(payload), encoding="utf-8")
 
     loaded = SaveStore(path)
@@ -612,6 +695,10 @@ def _break_setting_type(payload: dict[str, Any]) -> None:
     payload["settings"]["show_timer"] = "yes"
 
 
+def _unknown_setting(payload: dict[str, Any]) -> None:
+    payload["settings"]["unknown_setting"] = True
+
+
 def _too_many_entries(payload: dict[str, Any]) -> None:
     entry = {
         "score": 10,
@@ -689,6 +776,7 @@ def _extra_top_level_key(payload: dict[str, Any]) -> None:
         _break_leaderboard_type,
         _drop_stats,
         _break_setting_type,
+        _unknown_setting,
         _too_many_entries,
         _missing_entry_field,
         _boolean_score,

@@ -6,6 +6,7 @@ import pytest
 
 from tetris3d.camera import (
     DEFAULT_SENSITIVITY,
+    HorizontalViewDirection,
     KEYBOARD_PITCH_DEGREES_PER_SECOND,
     KEYBOARD_YAW_DEGREES_PER_SECOND,
     MAX_PITCH_DEGREES,
@@ -19,13 +20,20 @@ from tetris3d.camera import (
 )
 
 
-def make_rig(**kwargs: float) -> CameraRig:
+def make_rig(
+    *,
+    sensitivity: float = DEFAULT_SENSITIVITY,
+    horizontal_view_direction: HorizontalViewDirection | str = (
+        HorizontalViewDirection.FOLLOW_MOUSE
+    ),
+) -> CameraRig:
     return CameraRig(
         target=(0.0, 0.0, 0.0),
         distance=10.0,
         yaw=0.0,
         pitch=0.0,
-        **kwargs,
+        sensitivity=sensitivity,
+        horizontal_view_direction=horizontal_view_direction,
     )
 
 
@@ -98,17 +106,96 @@ def test_mouse_orbit_scales_with_sensitivity() -> None:
     fast.orbit_from_mouse(0.5, 0.1)
 
     assert normal.yaw == pytest.approx(
-        (-0.5 * MOUSE_ORBIT_DEGREES_PER_UNIT) % 360.0
+        0.5 * MOUSE_ORBIT_DEGREES_PER_UNIT
     )
     assert normal.pitch == pytest.approx(
         0.1 * MOUSE_ORBIT_DEGREES_PER_UNIT
     )
     assert fast.yaw == pytest.approx(
-        (-0.5 * MOUSE_ORBIT_DEGREES_PER_UNIT * 2.0) % 360.0
+        0.5 * MOUSE_ORBIT_DEGREES_PER_UNIT * 2.0
     )
     assert fast.pitch == pytest.approx(
         0.1 * MOUSE_ORBIT_DEGREES_PER_UNIT * 2.0
     )
+
+
+def test_default_horizontal_view_direction_is_follow_mouse() -> None:
+    rig = make_rig()
+
+    assert rig.horizontal_view_direction is (
+        HorizontalViewDirection.FOLLOW_MOUSE
+    )
+
+
+@pytest.mark.parametrize(
+    ("direction", "expected_yaw_sign"),
+    [
+        (HorizontalViewDirection.FOLLOW_MOUSE, 1.0),
+        (HorizontalViewDirection.DRAG_SCENE, -1.0),
+    ],
+)
+def test_mouse_horizontal_orbit_depends_on_view_direction(
+    direction: HorizontalViewDirection,
+    expected_yaw_sign: float,
+) -> None:
+    rig = make_rig(horizontal_view_direction=direction)
+
+    rig.orbit_from_mouse(0.5, 0.1)
+
+    assert rig.yaw == pytest.approx(
+        (expected_yaw_sign * 0.5 * MOUSE_ORBIT_DEGREES_PER_UNIT) % 360.0
+    )
+    assert rig.pitch == pytest.approx(
+        0.1 * MOUSE_ORBIT_DEGREES_PER_UNIT
+    )
+
+
+@pytest.mark.parametrize(
+    ("direction", "camera_moves_right"),
+    [
+        (HorizontalViewDirection.FOLLOW_MOUSE, True),
+        (HorizontalViewDirection.DRAG_SCENE, False),
+    ],
+)
+def test_mouse_right_moves_camera_right_only_when_following_mouse(
+    direction: HorizontalViewDirection,
+    camera_moves_right: bool,
+) -> None:
+    rig = make_rig(horizontal_view_direction=direction)
+
+    rig.orbit_from_mouse(0.25, 0.0)
+
+    camera_x = rig.camera_position()[0]
+    assert (camera_x > 0.0) is camera_moves_right
+    assert (camera_x < 0.0) is not camera_moves_right
+
+
+def test_keyboard_horizontal_orbit_ignores_horizontal_view_direction() -> None:
+    for direction in HorizontalViewDirection:
+        rig = make_rig(horizontal_view_direction=direction)
+
+        rig.orbit_from_keyboard(1.0, 1.0, 0.0)
+
+        assert rig.yaw == pytest.approx(KEYBOARD_YAW_DEGREES_PER_SECOND)
+
+
+def test_horizontal_view_direction_can_be_changed_at_runtime() -> None:
+    rig = make_rig()
+    rig.horizontal_view_direction = HorizontalViewDirection.DRAG_SCENE
+
+    rig.orbit_from_mouse(0.5, 0.0)
+
+    assert rig.horizontal_view_direction is HorizontalViewDirection.DRAG_SCENE
+    assert rig.yaw == pytest.approx(
+        (-0.5 * MOUSE_ORBIT_DEGREES_PER_UNIT) % 360.0
+    )
+
+
+def test_unknown_horizontal_view_direction_is_rejected() -> None:
+    rig = make_rig()
+
+    with pytest.raises(ValueError):
+        rig.horizontal_view_direction = "sideways"
 
 
 def test_keyboard_orbit_and_zoom_use_time_delta() -> None:

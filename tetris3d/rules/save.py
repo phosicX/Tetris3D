@@ -13,9 +13,11 @@ from types import MappingProxyType
 from typing import Final, TypeAlias, TypeVar
 
 from tetris3d.camera import (
+    DEFAULT_HORIZONTAL_VIEW_DIRECTION,
     DEFAULT_SENSITIVITY,
     MAX_SENSITIVITY,
     MIN_SENSITIVITY,
+    HorizontalViewDirection,
 )
 from tetris3d.rules.difficulty import Difficulty
 from tetris3d.rules.game import GameSnapshot
@@ -40,6 +42,9 @@ DEFAULT_SETTINGS: Final[Mapping[str, object]] = MappingProxyType(
         "sound_enabled": True,
         "master_volume": DEFAULT_MASTER_VOLUME,
         "fullscreen": False,
+        "horizontal_view_direction": (
+            DEFAULT_HORIZONTAL_VIEW_DIRECTION.value
+        ),
     }
 )
 
@@ -336,33 +341,66 @@ def _require_number(value: object, what: str) -> float:
 
 def _parse_settings(value: object) -> dict[str, object]:
     raw = _require_mapping(value, "设置")
-    _require_exact_keys(raw, _SETTING_KEYS, "设置")
+    settings = dict(raw)
+    if "horizontal_view_direction" not in settings:
+        # Saves written before 水平视角方向 existed omit the setting; fill it
+        # with the default so the rest of the settings block stays intact.
+        settings["horizontal_view_direction"] = DEFAULT_SETTINGS[
+            "horizontal_view_direction"
+        ]
+    _require_exact_keys(settings, _SETTING_KEYS, "设置")
     sensitivity = _require_number(
-        raw["mouse_sensitivity"], "设置 mouse_sensitivity"
+        settings["mouse_sensitivity"], "设置 mouse_sensitivity"
     )
     if not MIN_SENSITIVITY <= sensitivity <= MAX_SENSITIVITY:
         raise SaveValidationError(
             "设置 mouse_sensitivity 必须在 "
             f"{MIN_SENSITIVITY} 到 {MAX_SENSITIVITY} 之间。"
         )
-    volume = _require_number(raw["master_volume"], "设置 master_volume")
+    volume = _require_number(
+        settings["master_volume"], "设置 master_volume"
+    )
     if not MIN_MASTER_VOLUME <= volume <= MAX_MASTER_VOLUME:
         raise SaveValidationError(
             f"设置 master_volume 必须在 {MIN_MASTER_VOLUME:g} 到 "
             f"{MAX_MASTER_VOLUME:g} 之间。"
         )
+    horizontal_view_direction = settings["horizontal_view_direction"]
+    if not isinstance(horizontal_view_direction, str):
+        raise SaveValidationError(
+            "设置 horizontal_view_direction 必须是字符串。"
+        )
+    try:
+        parsed_horizontal_view_direction = HorizontalViewDirection(
+            horizontal_view_direction
+        ).value
+    except ValueError as exc:
+        allowed_directions = " 或 ".join(
+            direction.value for direction in HorizontalViewDirection
+        )
+        raise SaveValidationError(
+            "设置 horizontal_view_direction 必须是 "
+            f"{allowed_directions}。"
+        ) from exc
     return {
-        "ghost_piece": _require_bool(raw["ghost_piece"], "设置 ghost_piece"),
-        "next_preview": _require_bool(
-            raw["next_preview"], "设置 next_preview"
+        "ghost_piece": _require_bool(
+            settings["ghost_piece"], "设置 ghost_piece"
         ),
-        "show_timer": _require_bool(raw["show_timer"], "设置 show_timer"),
+        "next_preview": _require_bool(
+            settings["next_preview"], "设置 next_preview"
+        ),
+        "show_timer": _require_bool(
+            settings["show_timer"], "设置 show_timer"
+        ),
         "mouse_sensitivity": sensitivity,
         "sound_enabled": _require_bool(
-            raw["sound_enabled"], "设置 sound_enabled"
+            settings["sound_enabled"], "设置 sound_enabled"
         ),
         "master_volume": volume,
-        "fullscreen": _require_bool(raw["fullscreen"], "设置 fullscreen"),
+        "fullscreen": _require_bool(
+            settings["fullscreen"], "设置 fullscreen"
+        ),
+        "horizontal_view_direction": parsed_horizontal_view_direction,
     }
 
 

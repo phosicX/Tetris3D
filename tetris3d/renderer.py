@@ -38,6 +38,7 @@ from tetris3d.camera import (
     MIN_SENSITIVITY,
     BoardFace,
     CameraRig,
+    HorizontalViewDirection,
     camera_relative_moves,
     face_forward_world,
     face_right_world,
@@ -161,6 +162,10 @@ ACTION_LABELS = {
     "pitch_down": "视角下俯",
     "zoom_in": "视角放大",
     "zoom_out": "视角缩小",
+}
+HORIZONTAL_VIEW_DIRECTION_LABELS = {
+    HorizontalViewDirection.FOLLOW_MOUSE: "跟随鼠标",
+    HorizontalViewDirection.DRAG_SCENE: "拖拽场景",
 }
 KEY_DISPLAY_LABELS = {
     "left shift": "左 Shift",
@@ -536,6 +541,9 @@ class GameController(Entity):
         self._result_recorded = False
         self._difficulty_curves = difficulty_curves
         self._camera_rig = _make_camera_rig(self._stored_sensitivity())
+        self._camera_rig.horizontal_view_direction = (
+            self._stored_horizontal_view_direction()
+        )
         snapshot = self.session.snapshot()
         self._pending_difficulty = snapshot.difficulty
         self._pending_mode = snapshot.mode
@@ -604,6 +612,11 @@ class GameController(Entity):
 
     def _stored_sensitivity(self) -> float:
         return float(self._save_store.settings["mouse_sensitivity"])
+
+    def _stored_horizontal_view_direction(self) -> HorizontalViewDirection:
+        return HorizontalViewDirection(
+            str(self._save_store.settings["horizontal_view_direction"])
+        )
 
     @staticmethod
     def _held_direction(positive: str, negative: str) -> float:
@@ -1134,14 +1147,14 @@ class GameController(Entity):
             )
 
         add_toggle("ghost_piece", "幽灵方块", 0.28)
-        add_toggle("next_preview", "下一个方块预览", 0.19)
-        add_toggle("show_timer", "显示计时器", 0.10)
+        add_toggle("next_preview", "下一个方块预览", 0.20)
+        add_toggle("show_timer", "显示计时器", 0.12)
 
-        add_label(self._settings_general_page, "鼠标灵敏度（0.2–3.0）", 0.01)
+        add_label(self._settings_general_page, "鼠标灵敏度（0.2–3.0）", 0.04)
         self._make_button(
             self._settings_general_page,
             "-",
-            (-0.12, 0.01),
+            (-0.12, 0.04),
             (0.06, 0.05),
             lambda: self._adjust_sensitivity(-SENSITIVITY_STEP),
         )
@@ -1149,25 +1162,35 @@ class GameController(Entity):
             text="",
             parent=self._settings_general_page,
             origin=(0, 0),
-            position=(0.05, 0.01),
+            position=(0.05, 0.04),
             scale=1.0,
             color=ACCENT_COLOR,
         )
         self._make_button(
             self._settings_general_page,
             "+",
-            (0.22, 0.01),
+            (0.22, 0.04),
             (0.06, 0.05),
             lambda: self._adjust_sensitivity(SENSITIVITY_STEP),
         )
 
-        add_toggle("sound_enabled", "音效", -0.08)
+        add_label(self._settings_general_page, "水平视角方向", -0.04)
+        self._horizontal_view_direction_button = self._make_button(
+            self._settings_general_page,
+            "",
+            (0.05, -0.04),
+            (0.22, 0.05),
+            self._toggle_horizontal_view_direction,
+            text_size=0.85,
+        )
 
-        add_label(self._settings_general_page, "主音量（0–100%）", -0.17)
+        add_toggle("sound_enabled", "音效", -0.12)
+
+        add_label(self._settings_general_page, "主音量（0–100%）", -0.20)
         self._make_button(
             self._settings_general_page,
             "-",
-            (-0.12, -0.17),
+            (-0.12, -0.20),
             (0.06, 0.05),
             lambda: self._adjust_volume(-VOLUME_STEP),
         )
@@ -1175,19 +1198,19 @@ class GameController(Entity):
             text="",
             parent=self._settings_general_page,
             origin=(0, 0),
-            position=(0.05, -0.17),
+            position=(0.05, -0.20),
             scale=1.0,
             color=ACCENT_COLOR,
         )
         self._make_button(
             self._settings_general_page,
             "+",
-            (0.22, -0.17),
+            (0.22, -0.20),
             (0.06, 0.05),
             lambda: self._adjust_volume(VOLUME_STEP),
         )
 
-        add_toggle("fullscreen", "全屏显示", -0.26)
+        add_toggle("fullscreen", "全屏显示", -0.28)
 
         for index, action in enumerate(DEFAULT_KEY_BINDINGS):
             column = index // 10
@@ -1296,6 +1319,17 @@ class GameController(Entity):
             return
         self._update_setting("master_volume", adjusted)
 
+    def _toggle_horizontal_view_direction(self) -> None:
+        current = self._stored_horizontal_view_direction()
+        next_direction = (
+            HorizontalViewDirection.DRAG_SCENE
+            if current is HorizontalViewDirection.FOLLOW_MOUSE
+            else HorizontalViewDirection.FOLLOW_MOUSE
+        )
+        self._update_setting(
+            "horizontal_view_direction", next_direction.value
+        )
+
     def _update_setting(self, key: str, value: object) -> None:
         try:
             self._save_store.update_settings({key: value})
@@ -1313,6 +1347,9 @@ class GameController(Entity):
             key: action for action, key in self._key_bindings.items()
         }
         self._camera_rig.sensitivity = self._stored_sensitivity()
+        self._camera_rig.horizontal_view_direction = (
+            self._stored_horizontal_view_direction()
+        )
 
         desired_fullscreen = bool(settings.get("fullscreen", False))
         if desired_fullscreen != self._fullscreen_applied:
@@ -1350,6 +1387,11 @@ class GameController(Entity):
         volume = float(settings["master_volume"])
         self._setting_value_texts["master_volume"].text = (
             f"{round(volume * 100)}%"
+        )
+        self._horizontal_view_direction_button.text = (
+            HORIZONTAL_VIEW_DIRECTION_LABELS[
+                self._stored_horizontal_view_direction()
+            ]
         )
 
         for page, button in self._settings_tab_buttons.items():

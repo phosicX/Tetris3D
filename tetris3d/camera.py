@@ -29,6 +29,18 @@ class BoardFace(StrEnum):
     LEFT = "left"
 
 
+class HorizontalViewDirection(StrEnum):
+    """How right-button mouse drags turn the view horizontally."""
+
+    FOLLOW_MOUSE = "follow_mouse"
+    DRAG_SCENE = "drag_scene"
+
+
+DEFAULT_HORIZONTAL_VIEW_DIRECTION: Final[HorizontalViewDirection] = (
+    HorizontalViewDirection.FOLLOW_MOUSE
+)
+
+
 _FACES_BY_QUARTER_TURN: Final[tuple[BoardFace, ...]] = (
     BoardFace.FRONT,
     BoardFace.RIGHT,
@@ -124,6 +136,9 @@ class CameraRig:
         pitch: float = 0.0,
         zoom: float = DEFAULT_ZOOM,
         sensitivity: float = DEFAULT_SENSITIVITY,
+        horizontal_view_direction: HorizontalViewDirection | str = (
+            DEFAULT_HORIZONTAL_VIEW_DIRECTION
+        ),
     ) -> None:
         if distance <= 0.0:
             raise ValueError("distance must be positive")
@@ -136,6 +151,9 @@ class CameraRig:
         self._zoom = _clamp(float(zoom), MIN_ZOOM, MAX_ZOOM)
         self._sensitivity = _clamp(
             float(sensitivity), MIN_SENSITIVITY, MAX_SENSITIVITY
+        )
+        self._horizontal_view_direction = HorizontalViewDirection(
+            horizontal_view_direction
         )
 
     @property
@@ -164,6 +182,16 @@ class CameraRig:
             float(value), MIN_SENSITIVITY, MAX_SENSITIVITY
         )
 
+    @property
+    def horizontal_view_direction(self) -> HorizontalViewDirection:
+        return self._horizontal_view_direction
+
+    @horizontal_view_direction.setter
+    def horizontal_view_direction(
+        self, value: HorizontalViewDirection | str
+    ) -> None:
+        self._horizontal_view_direction = HorizontalViewDirection(value)
+
     def orbit(self, yaw_delta: float, pitch_delta: float) -> None:
         self._yaw = (self._yaw + yaw_delta) % 360.0
         self._pitch = _clamp(
@@ -174,7 +202,12 @@ class CameraRig:
 
     def orbit_from_mouse(self, dx: float, dy: float) -> None:
         scale = MOUSE_ORBIT_DEGREES_PER_UNIT * self._sensitivity
-        self.orbit(-dx * scale, dy * scale)
+        follow_mouse = (
+            self._horizontal_view_direction
+            is HorizontalViewDirection.FOLLOW_MOUSE
+        )
+        horizontal_sign = 1.0 if follow_mouse else -1.0
+        self.orbit(horizontal_sign * dx * scale, dy * scale)
 
     def orbit_from_keyboard(
         self,
