@@ -1102,154 +1102,240 @@ class GameController(Entity):
     def _build_settings_panel(self) -> None:
         panel = self._make_panel(242)
         self._settings_panel = panel
+        card_width = 1.26
+        card_height = 0.88
+        Entity(
+            parent=panel,
+            model="quad",
+            position=(0, 0),
+            scale=(card_width + 0.02, card_height + 0.02),
+            color=color.rgba32(70, 140, 210, 110),
+            z=0.48,
+        )
+        Entity(
+            parent=panel,
+            model="quad",
+            position=(0, 0),
+            scale=(card_width, card_height),
+            color=color.rgba32(12, 27, 48, 252),
+            z=0.47,
+        )
         Text(
             text="设置",
             parent=panel,
             origin=(0, 0),
-            position=(0, 0.445),
-            scale=2.0,
+            position=(0, 0.395),
+            scale=1.8,
             color=ACCENT_COLOR,
         )
+        Entity(
+            parent=panel,
+            model="quad",
+            position=(0, 0.315),
+            scale=(0.62, 0.062),
+            color=color.rgba32(16, 34, 58, 230),
+            z=0.45,
+        )
         for page, label, x_position in (
-            (_SettingsPage.GENERAL, "常规设置", -0.13),
-            (_SettingsPage.CONTROLS, "键位设置", 0.13),
+            (_SettingsPage.GENERAL, "常规设置", -0.15),
+            (_SettingsPage.CONTROLS, "键位设置", 0.15),
         ):
             self._settings_tab_buttons[page] = self._make_button(
                 panel,
                 label,
-                (x_position, 0.365),
-                (0.22, 0.055),
+                (x_position, 0.315),
+                (0.29, 0.052),
                 lambda selected=page: self._select_settings_page(selected),
-                text_size=0.9,
+                text_size=0.85,
             )
+        Entity(
+            parent=panel,
+            model="quad",
+            position=(0, 0.275),
+            scale=(1.10, 0.0025),
+            color=color.rgba32(85, 155, 225, 70),
+            z=0.45,
+        )
         self._settings_general_page = Entity(parent=panel)
         self._settings_controls_page = Entity(parent=panel)
+        content_left = -0.55
+        content_right = 0.55
 
-        def add_label(parent: Entity, text: str, y: float) -> None:
+        def add_group_header(text: str, y: float) -> None:
+            Entity(
+                parent=self._settings_general_page,
+                model="quad",
+                position=(content_left + 0.004, y),
+                scale=(0.008, 0.026),
+                color=ACCENT_COLOR,
+                z=0.44,
+            )
             Text(
                 text=text,
-                parent=parent,
+                parent=self._settings_general_page,
                 origin=(-0.5, 0.5),
-                position=(-0.84, y + 0.013),
-                scale=0.9,
+                position=(content_left + 0.022, y + 0.010),
+                scale=0.82,
+                color=ACCENT_COLOR,
+            )
+
+        def add_row_label(text: str, y: float) -> None:
+            Text(
+                text=text,
+                parent=self._settings_general_page,
+                origin=(-0.5, 0.5),
+                position=(content_left + 0.03, y + 0.012),
+                scale=0.86,
                 color=TEXT_COLOR,
             )
 
         def add_toggle(key: str, label: str, y: float) -> None:
-            add_label(self._settings_general_page, label, y)
+            add_row_label(label, y)
             self._setting_toggle_buttons[key] = self._make_button(
                 self._settings_general_page,
                 "",
-                (0.05, y),
-                (0.18, 0.05),
+                (content_right - 0.08, y),
+                (0.16, 0.042),
                 lambda setting=key: self._toggle_setting(setting),
+                text_size=0.82,
+            )
+
+        def add_stepper(
+            y: float,
+            value_key: str,
+            decrease: Callable[[], None],
+            increase: Callable[[], None],
+        ) -> None:
+            self._make_button(
+                self._settings_general_page,
+                "-",
+                (0.27, y),
+                (0.06, 0.042),
+                decrease,
+                text_size=0.9,
+            )
+            self._setting_value_texts[value_key] = Text(
+                text="",
+                parent=self._settings_general_page,
+                origin=(0, 0),
+                position=(0.39, y),
+                scale=0.9,
+                color=ACCENT_COLOR,
+            )
+            self._make_button(
+                self._settings_general_page,
+                "+",
+                (0.51, y),
+                (0.06, 0.042),
+                increase,
                 text_size=0.9,
             )
 
-        add_toggle("ghost_piece", "幽灵方块", 0.28)
-        add_toggle("next_preview", "下一个方块预览", 0.20)
-        add_toggle("show_timer", "显示计时器", 0.12)
+        y_cursor = 0.240
 
-        add_label(self._settings_general_page, "鼠标灵敏度（0.2–3.0）", 0.04)
-        self._make_button(
-            self._settings_general_page,
-            "-",
-            (-0.12, 0.04),
-            (0.06, 0.05),
+        def next_group_header(text: str) -> None:
+            nonlocal y_cursor
+            add_group_header(text, y_cursor)
+            y_cursor -= 0.034
+
+        def next_row() -> float:
+            nonlocal y_cursor
+            row_y = y_cursor
+            y_cursor -= 0.046
+            return row_y
+
+        def next_gap() -> None:
+            nonlocal y_cursor
+            y_cursor -= 0.014
+
+        next_group_header("显示")
+        add_toggle("ghost_piece", "幽灵方块", next_row())
+        add_toggle("next_preview", "下一个方块预览", next_row())
+        add_toggle("show_timer", "显示计时器", next_row())
+        next_gap()
+
+        next_group_header("视角")
+        sensitivity_y = next_row()
+        add_row_label("鼠标灵敏度（0.2–3.0）", sensitivity_y)
+        add_stepper(
+            sensitivity_y,
+            "mouse_sensitivity",
             lambda: self._adjust_sensitivity(-SENSITIVITY_STEP),
-        )
-        self._setting_value_texts["mouse_sensitivity"] = Text(
-            text="",
-            parent=self._settings_general_page,
-            origin=(0, 0),
-            position=(0.05, 0.04),
-            scale=1.0,
-            color=ACCENT_COLOR,
-        )
-        self._make_button(
-            self._settings_general_page,
-            "+",
-            (0.22, 0.04),
-            (0.06, 0.05),
             lambda: self._adjust_sensitivity(SENSITIVITY_STEP),
         )
-
-        add_label(self._settings_general_page, "水平视角方向", -0.04)
+        horizontal_y = next_row()
+        add_row_label("水平视角方向", horizontal_y)
         self._horizontal_view_direction_button = self._make_button(
             self._settings_general_page,
             "",
-            (0.05, -0.04),
-            (0.22, 0.05),
+            (content_right - 0.13, horizontal_y),
+            (0.26, 0.042),
             self._toggle_horizontal_view_direction,
-            text_size=0.85,
+            text_size=0.8,
         )
+        next_gap()
 
-        add_toggle("sound_enabled", "音效", -0.12)
-
-        add_label(self._settings_general_page, "主音量（0–100%）", -0.20)
-        self._make_button(
-            self._settings_general_page,
-            "-",
-            (-0.12, -0.20),
-            (0.06, 0.05),
+        next_group_header("音频")
+        add_toggle("sound_enabled", "音效", next_row())
+        volume_y = next_row()
+        add_row_label("主音量（0–100%）", volume_y)
+        add_stepper(
+            volume_y,
+            "master_volume",
             lambda: self._adjust_volume(-VOLUME_STEP),
-        )
-        self._setting_value_texts["master_volume"] = Text(
-            text="",
-            parent=self._settings_general_page,
-            origin=(0, 0),
-            position=(0.05, -0.20),
-            scale=1.0,
-            color=ACCENT_COLOR,
-        )
-        self._make_button(
-            self._settings_general_page,
-            "+",
-            (0.22, -0.20),
-            (0.06, 0.05),
             lambda: self._adjust_volume(VOLUME_STEP),
         )
+        next_gap()
 
-        add_toggle("fullscreen", "全屏显示", -0.28)
+        next_group_header("全屏")
+        add_toggle("fullscreen", "全屏显示", next_row())
 
         for index, action in enumerate(DEFAULT_KEY_BINDINGS):
             column = index // 10
             row = index % 10
-            y_position = 0.28 - row * 0.062
-            label_left = -0.84 if column == 0 else -0.02
-            button_x = -0.17 if column == 0 else 0.66
+            y_position = 0.235 - row * 0.050
+            label_left = -0.52 if column == 0 else 0.06
+            button_x = -0.13 if column == 0 else 0.45
             Text(
                 text=_action_label(action),
                 parent=self._settings_controls_page,
                 origin=(-0.5, 0.5),
-                position=(label_left, y_position + 0.013),
-                scale=0.66,
+                position=(label_left, y_position + 0.012),
+                scale=0.80,
                 color=TEXT_COLOR,
             )
             self._binding_buttons[action] = self._make_button(
                 self._settings_controls_page,
                 "",
                 (button_x, y_position),
-                (0.19, 0.045),
+                (0.20, 0.038),
                 lambda selected=action: self._begin_rebinding(selected),
-                text_size=0.64,
+                text_size=0.70,
             )
+        Entity(
+            parent=self._settings_controls_page,
+            model="quad",
+            position=(0, 0.010),
+            scale=(0.0025, 0.47),
+            color=color.rgba32(85, 155, 225, 55),
+            z=0.45,
+        )
 
         self._settings_status_text = Text(
             text="",
             parent=panel,
             origin=(0, 0),
             position=(0, -0.335),
-            scale=0.85,
+            scale=0.82,
             color=MUTED_TEXT_COLOR,
         )
         self._settings_back_button = self._make_button(
             panel,
             "返回",
-            (0, -0.445),
-            (0.26, 0.06),
+            (0, -0.395),
+            (0.24, 0.052),
             self._back_from_settings,
-            text_size=1.0,
+            text_size=0.95,
         )
 
     def _controls_help_text(self) -> str:
