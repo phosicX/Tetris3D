@@ -53,8 +53,12 @@ _FORWARD_BY_QUARTER_TURN: Final[tuple[tuple[int, int], ...]] = (
     (0, -1),
     (1, 0),
 )
+# With Ursina/Panda's camera look_at(up=+Y), screen right is up x forward,
+# which in rules space (x, y) is the counter-clockwise perpendicular of the
+# forward delta. Keep this sign in sync with the rendered view: looking at
+# the front face (yaw 0, camera on +Z), screen right is world -X.
 _RIGHT_BY_QUARTER_TURN: Final[tuple[tuple[int, int], ...]] = tuple(
-    (forward_y, -forward_x)
+    (-forward_y, forward_x)
     for forward_x, forward_y in _FORWARD_BY_QUARTER_TURN
 )
 _FORWARD_WORLD_BY_FACE: Final[
@@ -111,7 +115,7 @@ def face_forward_world(face: BoardFace) -> tuple[float, float]:
 def face_right_world(face: BoardFace) -> tuple[float, float]:
     """World (x, z) unit direction to the screen right on a face."""
     forward_x, forward_z = face_forward_world(face)
-    return (-forward_z, forward_x)
+    return (forward_z, -forward_x)
 
 
 def _clamp(value: float, minimum: float, maximum: float) -> float:

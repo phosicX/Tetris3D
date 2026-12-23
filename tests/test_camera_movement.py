@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import pytest
 
 from tetris3d.camera import (
@@ -19,13 +21,13 @@ from tests.helpers import make_session
 @pytest.mark.parametrize(
     ("yaw", "face", "forward", "right"),
     [
-        (0.0, BoardFace.FRONT, (0, 1), (1, 0)),
-        (90.0, BoardFace.RIGHT, (-1, 0), (0, 1)),
-        (180.0, BoardFace.BACK, (0, -1), (-1, 0)),
-        (270.0, BoardFace.LEFT, (1, 0), (0, -1)),
-        (360.0, BoardFace.FRONT, (0, 1), (1, 0)),
-        (-90.0, BoardFace.LEFT, (1, 0), (0, -1)),
-        (720.0, BoardFace.FRONT, (0, 1), (1, 0)),
+        (0.0, BoardFace.FRONT, (0, 1), (-1, 0)),
+        (90.0, BoardFace.RIGHT, (-1, 0), (0, -1)),
+        (180.0, BoardFace.BACK, (0, -1), (1, 0)),
+        (270.0, BoardFace.LEFT, (1, 0), (0, 1)),
+        (360.0, BoardFace.FRONT, (0, 1), (-1, 0)),
+        (-90.0, BoardFace.LEFT, (1, 0), (0, 1)),
+        (720.0, BoardFace.FRONT, (0, 1), (-1, 0)),
     ],
 )
 def test_each_face_maps_wasd_to_its_board_axes(
@@ -104,20 +106,39 @@ def test_forward_is_the_cardinal_direction_closest_to_camera_to_center(
 @pytest.mark.parametrize(
     "yaw", [0.0, 30.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0]
 )
-def test_screen_right_is_the_clockwise_turn_of_forward_in_rules_space(
+def test_screen_right_is_perpendicular_to_forward_in_rules_space(
     yaw: float,
 ) -> None:
     forward_x, forward_y = forward_delta(yaw)
-    assert right_delta(yaw) == (forward_y, -forward_x)
+    assert right_delta(yaw) == (-forward_y, forward_x)
+
+
+@pytest.mark.parametrize(
+    "yaw", [0.0, 30.0, 60.0, 90.0, 150.0, 180.0, 225.0, 270.0, 315.0]
+)
+def test_right_delta_matches_ursina_camera_right_vector(yaw: float) -> None:
+    """Screen right must agree with the rendered camera, not just algebra."""
+    rig = CameraRig(
+        target=(0.0, 0.0, 0.0), distance=10.0, yaw=yaw, pitch=0.0
+    )
+    cam_x, _, cam_z = rig.camera_position()
+    length = math.hypot(cam_x, cam_z)
+    forward_x, forward_z = -cam_x / length, -cam_z / length
+    # Ursina/Panda look_at(up=+Y): screen right = up x forward.
+    right_world_x, right_world_z = forward_z, -forward_x
+    dx, dy = right_delta(yaw)
+    # A rules delta (dx, dy) is world (x, z) = (dx, -dy).
+    dot = dx * right_world_x + (-dy) * right_world_z
+    assert dot > 0.0
 
 
 @pytest.mark.parametrize(
     ("yaw", "face", "forward_world", "right_world"),
     [
-        (0.0, BoardFace.FRONT, (0.0, -1.0), (1.0, 0.0)),
-        (90.0, BoardFace.RIGHT, (-1.0, 0.0), (0.0, -1.0)),
-        (180.0, BoardFace.BACK, (0.0, 1.0), (-1.0, 0.0)),
-        (270.0, BoardFace.LEFT, (1.0, 0.0), (0.0, 1.0)),
+        (0.0, BoardFace.FRONT, (0.0, -1.0), (-1.0, 0.0)),
+        (90.0, BoardFace.RIGHT, (-1.0, 0.0), (0.0, 1.0)),
+        (180.0, BoardFace.BACK, (0.0, 1.0), (1.0, 0.0)),
+        (270.0, BoardFace.LEFT, (1.0, 0.0), (0.0, -1.0)),
     ],
 )
 def test_face_world_vectors_match_the_rules_space_deltas(
@@ -147,19 +168,19 @@ def test_movement_mapping_follows_camera_orbit_in_real_time() -> None:
     assert camera_relative_moves(rig.yaw) == {
         "move_forward": (-1, 0),
         "move_backward": (1, 0),
-        "move_left": (0, -1),
-        "move_right": (0, 1),
+        "move_left": (0, 1),
+        "move_right": (0, -1),
     }
 
     rig.orbit(100.0, 0.0)
     assert facing_face(rig.yaw) is BoardFace.BACK
     assert camera_relative_moves(rig.yaw)["move_forward"] == (0, -1)
-    assert camera_relative_moves(rig.yaw)["move_right"] == (-1, 0)
+    assert camera_relative_moves(rig.yaw)["move_right"] == (1, 0)
 
     rig.orbit(100.0, 0.0)
     assert facing_face(rig.yaw) is BoardFace.LEFT
     assert camera_relative_moves(rig.yaw)["move_forward"] == (1, 0)
-    assert camera_relative_moves(rig.yaw)["move_right"] == (0, -1)
+    assert camera_relative_moves(rig.yaw)["move_right"] == (0, 1)
 
     rig.orbit(100.0, 0.0)
     assert facing_face(rig.yaw) is BoardFace.FRONT
@@ -167,7 +188,7 @@ def test_movement_mapping_follows_camera_orbit_in_real_time() -> None:
 
     rig.orbit(0.0, 30.0)
     rig.zoom_by(0.2)
-    assert camera_relative_moves(rig.yaw)["move_right"] == (1, 0)
+    assert camera_relative_moves(rig.yaw)["move_right"] == (-1, 0)
 
 
 def test_camera_relative_deltas_drive_the_unchanged_rules_core() -> None:
@@ -180,4 +201,4 @@ def test_camera_relative_deltas_drive_the_unchanged_rules_core() -> None:
     assert session.move(*moves["move_forward"]) is True
     assert session.snapshot().active_tetracube.anchor == (0, 1, 11)
     assert session.move(*moves["move_right"]) is True
-    assert session.snapshot().active_tetracube.anchor == (0, 2, 11)
+    assert session.snapshot().active_tetracube.anchor == (0, 0, 11)
