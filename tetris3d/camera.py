@@ -41,19 +41,17 @@ _FORWARD_BY_QUARTER_TURN: Final[tuple[tuple[int, int], ...]] = (
     (0, -1),
     (1, 0),
 )
-_RIGHT_BY_QUARTER_TURN: Final[tuple[tuple[int, int], ...]] = (
-    (1, 0),
-    (0, 1),
-    (-1, 0),
-    (0, -1),
+_RIGHT_BY_QUARTER_TURN: Final[tuple[tuple[int, int], ...]] = tuple(
+    (forward_y, -forward_x)
+    for forward_x, forward_y in _FORWARD_BY_QUARTER_TURN
 )
 _FORWARD_WORLD_BY_FACE: Final[
     dict[BoardFace, tuple[float, float]]
 ] = {
-    BoardFace.FRONT: (0.0, -1.0),
-    BoardFace.RIGHT: (-1.0, 0.0),
-    BoardFace.BACK: (0.0, 1.0),
-    BoardFace.LEFT: (1.0, 0.0),
+    face: (float(forward_x), float(-forward_y))
+    for face, (forward_x, forward_y) in zip(
+        _FACES_BY_QUARTER_TURN, _FORWARD_BY_QUARTER_TURN, strict=True
+    )
 }
 
 
@@ -69,11 +67,6 @@ def _quarter_turn(yaw_degrees: float) -> int:
 def facing_face(yaw_degrees: float) -> BoardFace:
     """Return the board face the camera faces after snapping to an axis."""
     return _FACES_BY_QUARTER_TURN[_quarter_turn(yaw_degrees)]
-
-
-def snapped_yaw_degrees(yaw_degrees: float) -> float:
-    """Snap the camera's horizontal yaw to the nearest quarter turn."""
-    return float(_quarter_turn(yaw_degrees) * 90)
 
 
 def forward_delta(yaw_degrees: float) -> tuple[int, int]:
@@ -101,6 +94,12 @@ def camera_relative_moves(yaw_degrees: float) -> dict[str, tuple[int, int]]:
 def face_forward_world(face: BoardFace) -> tuple[float, float]:
     """World (x, z) unit direction pointing from a face into the board."""
     return _FORWARD_WORLD_BY_FACE[BoardFace(face)]
+
+
+def face_right_world(face: BoardFace) -> tuple[float, float]:
+    """World (x, z) unit direction to the screen right on a face."""
+    forward_x, forward_z = face_forward_world(face)
+    return (-forward_z, forward_x)
 
 
 def _clamp(value: float, minimum: float, maximum: float) -> float:

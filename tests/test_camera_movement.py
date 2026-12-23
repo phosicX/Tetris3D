@@ -6,10 +6,11 @@ from tetris3d.camera import (
     BoardFace,
     CameraRig,
     camera_relative_moves,
+    face_forward_world,
+    face_right_world,
     facing_face,
     forward_delta,
     right_delta,
-    snapped_yaw_degrees,
 )
 from tetris3d.rules.shapes import TetracubeKind
 from tests.helpers import make_session
@@ -76,27 +77,6 @@ def test_each_face_owns_a_half_open_45_degree_sector(
 
 
 @pytest.mark.parametrize(
-    ("yaw", "snapped"),
-    [
-        (0.0, 0.0),
-        (44.9, 0.0),
-        (45.0, 90.0),
-        (134.9, 90.0),
-        (135.0, 180.0),
-        (225.0, 270.0),
-        (314.9, 270.0),
-        (315.0, 0.0),
-        (-45.0, 0.0),
-        (-45.1, 270.0),
-    ],
-)
-def test_snapped_yaw_is_the_axis_of_the_facing_face(
-    yaw: float, snapped: float
-) -> None:
-    assert snapped_yaw_degrees(yaw) == snapped
-
-
-@pytest.mark.parametrize(
     "yaw",
     [0.0, 15.0, 30.0, 44.0, 46.0, 89.0, 91.0, 150.0, 179.0, 260.0, 300.0],
 )
@@ -129,6 +109,31 @@ def test_screen_right_is_the_clockwise_turn_of_forward_in_rules_space(
 ) -> None:
     forward_x, forward_y = forward_delta(yaw)
     assert right_delta(yaw) == (forward_y, -forward_x)
+
+
+@pytest.mark.parametrize(
+    ("yaw", "face", "forward_world", "right_world"),
+    [
+        (0.0, BoardFace.FRONT, (0.0, -1.0), (1.0, 0.0)),
+        (90.0, BoardFace.RIGHT, (-1.0, 0.0), (0.0, -1.0)),
+        (180.0, BoardFace.BACK, (0.0, 1.0), (-1.0, 0.0)),
+        (270.0, BoardFace.LEFT, (1.0, 0.0), (0.0, 1.0)),
+    ],
+)
+def test_face_world_vectors_match_the_rules_space_deltas(
+    yaw: float,
+    face: BoardFace,
+    forward_world: tuple[float, float],
+    right_world: tuple[float, float],
+) -> None:
+    assert facing_face(yaw) is face
+    assert face_forward_world(face) == forward_world
+    assert face_right_world(face) == right_world
+    assert forward_delta(yaw) == (
+        int(forward_world[0]),
+        int(-forward_world[1]),
+    )
+    assert right_delta(yaw) == (int(right_world[0]), int(-right_world[1]))
 
 
 def test_movement_mapping_follows_camera_orbit_in_real_time() -> None:

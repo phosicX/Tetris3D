@@ -40,6 +40,7 @@ from tetris3d.camera import (
     CameraRig,
     camera_relative_moves,
     face_forward_world,
+    face_right_world,
     facing_face,
 )
 from tetris3d.rules.difficulty import Difficulty, FallSpeedCurve
@@ -2090,7 +2091,7 @@ class GameController(Entity):
         self._face_arrows: dict[BoardFace, Entity] = {}
         for face in BoardFace:
             forward_x, forward_z = face_forward_world(face)
-            right_x, right_z = -forward_z, forward_x
+            right_x, right_z = face_right_world(face)
             # The inward direction points away from the face's outward side.
             edge_x = -forward_x * (width / 2.0 + 0.03)
             edge_z = -forward_z * (depth / 2.0 + 0.03)
