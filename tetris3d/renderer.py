@@ -36,7 +36,11 @@ from tetris3d.camera import (
     DEFAULT_SENSITIVITY,
     MAX_SENSITIVITY,
     MIN_SENSITIVITY,
+    BoardFace,
     CameraRig,
+    camera_relative_moves,
+    face_forward_world,
+    facing_face,
 )
 from tetris3d.rules.difficulty import Difficulty, FallSpeedCurve
 from tetris3d.rules.game import (
@@ -97,6 +101,11 @@ MUTED_TEXT_COLOR = color.rgba32(170, 200, 230, 225)
 ACCENT_COLOR = color.rgba32(115, 205, 255, 255)
 WARNING_COLOR = color.rgba32(255, 125, 135, 255)
 PAUSE_COLOR = color.rgba32(255, 214, 110, 255)
+FACE_GLASS_COLOR = color.rgba(0.38, 0.72, 1.0, 0.055)
+FACE_GLASS_HIGHLIGHT_COLOR = color.rgba(0.62, 0.88, 1.0, 0.2)
+FRAME_COLOR = color.rgba32(145, 220, 255, 155)
+FRAME_HIGHLIGHT_COLOR = color.rgba32(225, 248, 255, 255)
+FORWARD_ARROW_COLOR = color.rgba32(255, 224, 120, 255)
 
 DIFFICULTY_LABELS = {
     Difficulty.EASY: "简单",
@@ -170,12 +179,6 @@ KEY_DISPLAY_LABELS = {
     "enter": "Enter",
     "tab": "Tab",
     "backspace": "退格",
-}
-MOVE_ACTIONS = {
-    "move_left": (-1, 0),
-    "move_right": (1, 0),
-    "move_forward": (0, 1),
-    "move_backward": (0, -1),
 }
 ROTATION_ACTIONS = {
     "rotate_z_negative": (RotationAxis.Z, -1),
@@ -541,6 +544,7 @@ class GameController(Entity):
             else TIME_LIMIT_PRESETS_SECONDS[0]
         )
         self._view = _View.MAIN_MENU
+        self._facing_face: BoardFace | None = None
         self._locked_entities: dict[Cell, CubeEntity] = {}
         self._active_entities: dict[Cell, CubeEntity] = {}
         self._ghost_entities: dict[Cell, CubeEntity] = {}
@@ -638,6 +642,7 @@ class GameController(Entity):
     def _apply_camera(self) -> None:
         _apply_camera_rig(self._camera_rig)
         self._position_preview()
+        self._refresh_forward_indicator()
 
     def _position_preview(self) -> None:
         half_width = PREVIEW_DEPTH * math.tan(
@@ -742,8 +747,10 @@ class GameController(Entity):
         action = self._actions_by_key.get(key)
         if action is None:
             return False
-        if action in MOVE_ACTIONS:
-            self.session.move(*MOVE_ACTIONS[action])
+        movement = camera_relative_moves(self._camera_rig.yaw)
+        if action in movement:
+            dx, dy = movement[action]
+            self.session.move(dx, dy)
         elif action in ROTATION_ACTIONS:
             axis, direction = ROTATION_ACTIONS[action]
             self.session.rotate(axis, direction)
@@ -1233,8 +1240,8 @@ class GameController(Entity):
         )
 
         return (
-            f"移动：{key('move_left')}/{key('move_right')} 左右，"
-            f"{key('move_forward')}/{key('move_backward')} 前后    "
+            f"移动：{key('move_forward')}/{key('move_backward')} "
+            f"前后（随视角）、{key('move_left')}/{key('move_right')} 左右    "
             f"旋转：{key('rotate_z_negative')}/{key('rotate_z_positive')}、"
             f"{key('rotate_x_negative')}/{key('rotate_x_positive')}、"
             f"{key('rotate_y_negative')}/{key('rotate_y_positive')}\n"
@@ -1941,36 +1948,37 @@ class GameController(Entity):
         depth = float(BOARD_DEPTH)
         height = float(BOARD_HEIGHT)
 
-        glass = color.rgba(0.38, 0.72, 1.0, 0.055)
         grid = color.rgba32(105, 185, 255, 70)
-        frame = color.rgba32(145, 220, 255, 155)
 
         # Translucent panes give the frame a glass feel without hiding
-        # interior cubes.
-        self._add_box(
-            (0, height / 2, -depth / 2),
-            (width, height, 0.01),
-            glass,
-            name="back_glass",
-        )
-        self._add_box(
-            (0, height / 2, depth / 2),
-            (width, height, 0.01),
-            glass,
-            name="front_glass",
-        )
-        self._add_box(
-            (-width / 2, height / 2, 0),
-            (0.01, height, depth),
-            glass,
-            name="left_glass",
-        )
-        self._add_box(
-            (width / 2, height / 2, 0),
-            (0.01, height, depth),
-            glass,
-            name="right_glass",
-        )
+        # interior cubes. The pane of the face currently facing the player
+        # is brightened dynamically in _refresh_forward_indicator.
+        self._face_glass: dict[BoardFace, Entity] = {
+            BoardFace.BACK: self._add_box(
+                (0, height / 2, -depth / 2),
+                (width, height, 0.01),
+                FACE_GLASS_COLOR,
+                name="back_glass",
+            ),
+            BoardFace.FRONT: self._add_box(
+                (0, height / 2, depth / 2),
+                (width, height, 0.01),
+                FACE_GLASS_COLOR,
+                name="front_glass",
+            ),
+            BoardFace.LEFT: self._add_box(
+                (-width / 2, height / 2, 0),
+                (0.01, height, depth),
+                FACE_GLASS_COLOR,
+                name="left_glass",
+            ),
+            BoardFace.RIGHT: self._add_box(
+                (width / 2, height / 2, 0),
+                (0.01, height, depth),
+                FACE_GLASS_COLOR,
+                name="right_glass",
+            ),
+        }
         self._add_box(
             (0, -0.01, 0),
             (width, 0.02, depth),
@@ -1978,30 +1986,52 @@ class GameController(Entity):
             name="floor_glass",
         )
 
-        # Glass frame: four corner posts plus top and bottom beams.
-        for x in (-width / 2, width / 2):
-            for z in (-depth / 2, depth / 2):
-                self._add_box(
+        # Glass frame: four corner posts plus top and bottom beams. Each
+        # entity is tracked per face so the facing border can brighten.
+        self._face_frame: dict[BoardFace, list[Entity]] = {
+            face: [] for face in BoardFace
+        }
+        for x_face, x in (
+            (BoardFace.LEFT, -width / 2),
+            (BoardFace.RIGHT, width / 2),
+        ):
+            for z_face, z in (
+                (BoardFace.BACK, -depth / 2),
+                (BoardFace.FRONT, depth / 2),
+            ):
+                post = self._add_box(
                     (x, height / 2, z),
                     (0.12, height + 0.12, 0.12),
-                    frame,
+                    FRAME_COLOR,
                     name="frame_post",
                 )
+                self._face_frame[x_face].append(post)
+                self._face_frame[z_face].append(post)
         for y in (0.0, height):
-            for z in (-depth / 2, depth / 2):
-                self._add_box(
+            for z_face, z in (
+                (BoardFace.BACK, -depth / 2),
+                (BoardFace.FRONT, depth / 2),
+            ):
+                beam = self._add_box(
                     (0, y, z),
                     (width + 0.12, 0.10, 0.10),
-                    frame,
+                    FRAME_COLOR,
                     name="frame_beam",
                 )
-            for x in (-width / 2, width / 2):
-                self._add_box(
+                self._face_frame[z_face].append(beam)
+            for x_face, x in (
+                (BoardFace.LEFT, -width / 2),
+                (BoardFace.RIGHT, width / 2),
+            ):
+                beam = self._add_box(
                     (x, y, 0),
                     (0.10, 0.10, depth + 0.12),
-                    frame,
+                    FRAME_COLOR,
                     name="frame_beam",
                 )
+                self._face_frame[x_face].append(beam)
+
+        self._build_forward_arrows(width, depth)
 
         # Floor grid at every cell boundary.
         for i in range(BOARD_WIDTH + 1):
@@ -2055,6 +2085,62 @@ class GameController(Entity):
                     grid,
                     name="grid_wall",
                 )
+
+    def _build_forward_arrows(self, width: float, depth: float) -> None:
+        self._face_arrows: dict[BoardFace, Entity] = {}
+        for face in BoardFace:
+            forward_x, forward_z = face_forward_world(face)
+            right_x, right_z = -forward_z, forward_x
+            # The inward direction points away from the face's outward side.
+            edge_x = -forward_x * (width / 2.0 + 0.03)
+            edge_z = -forward_z * (depth / 2.0 + 0.03)
+            root = Entity(parent=self, enabled=False, name="forward_arrow")
+            parts = (
+                # (distance along forward, lateral offset, length, width)
+                (-0.66, 0.0, 0.56, 0.14),
+                (-0.27, 0.0, 0.16, 0.70),
+                (-0.12, 0.0, 0.16, 0.46),
+                (0.03, 0.0, 0.16, 0.20),
+            )
+            for distance, lateral, length, breadth in parts:
+                center_x = (
+                    edge_x + forward_x * distance + right_x * lateral
+                )
+                center_z = (
+                    edge_z + forward_z * distance + right_z * lateral
+                )
+                if abs(forward_x) > 0.5:
+                    scale = (length, 0.06, breadth)
+                else:
+                    scale = (breadth, 0.06, length)
+                Entity(
+                    parent=root,
+                    model="cube",
+                    position=(center_x, 0.085, center_z),
+                    scale=scale,
+                    color=FORWARD_ARROW_COLOR,
+                    shader=unlit_shader,
+                )
+            self._face_arrows[face] = root
+
+    def _refresh_forward_indicator(self) -> None:
+        face = facing_face(self._camera_rig.yaw)
+        if face is self._facing_face:
+            return
+        self._facing_face = face
+        for candidate, glass in self._face_glass.items():
+            glass.color = (
+                FACE_GLASS_HIGHLIGHT_COLOR
+                if candidate is face
+                else FACE_GLASS_COLOR
+            )
+        for entities in self._face_frame.values():
+            for entity in entities:
+                entity.color = FRAME_COLOR
+        for entity in self._face_frame[face]:
+            entity.color = FRAME_HIGHLIGHT_COLOR
+        for candidate, arrow in self._face_arrows.items():
+            arrow.enabled = candidate is face
 
     def _sync_preview(
         self,
